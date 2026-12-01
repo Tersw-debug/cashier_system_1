@@ -36,6 +36,11 @@ from PySide6.QtWidgets import (
     QFileDialog
 )
 
+from UI.manufacturing_admin import (
+    open_raw_materials_window,
+    open_product_bom_window,
+)
+
 from UI.common import is_dark
 from UI.router import go_login
 from Services import admin_service as svc
@@ -363,6 +368,10 @@ ADMIN_GROUPS = [
     ("الملخص", [
         ("المنتجات", "products"), ("الأقسام", "sections"), ("وحدات القياس", "units"),
         ("باركود المنتجات", "product_barcodes"), ("الضرائب", "tax_rates"),
+    ]),
+    ("التصنيع", [
+        ("المواد الخام", "raw_materials"),
+        ("تركيبات المنتجات (BOM)", "product_bom"),
     ]),
     ("المخزون", [
         ("أرصدة المخزون", "stock_levels"), ("الأصناف منخفضة المخزون", "low_stock_products"),
@@ -804,45 +813,81 @@ def _selected_row(table: QTableView) -> list[Any] | None:
             for column in range(model.columnCount())]
 
 
-def _open_audit_log_details(
-    table: QTableView,
-    parent: QWidget,
-    columns: list[str],
-):
-    """Show audit/debt details, formatting JSON columns when present."""
-    values = _selected_row(table)
+# Stored names, same order as the SQL / "columns" of debt_log.
+AUDIT_FIELDS = (
+    "audit_id", "created_at", "user_id", "username", "action",
+    "entity", "entity_id", "old_values", "new_values", "note",
+)
 
+_BADGE = (
+    "color: #6b7280; background: rgba(107,114,128,0.15);"
+    " border-radius: 4px; padding: 1px 8px;"
+)
+
+
+def _json_labels(entity: str) -> dict[str, str]:
+    """Arabic labels for the keys inside old_values/new_values, from FIELD_DEFS."""
+    entity = (entity or "").strip().lower()
+    for name in (entity, entity + "s"):
+        if name in svc.FIELD_DEFS:
+            return {f["name"]: f["label"] for f in svc.FIELD_DEFS[name]}
+    return {}
+
+
+def _pair_row(formal: str, stored: str, value, colors: dict, labels: dict | None = None):
+    """One card: [formal name] [stored name] and the value below.
+    A dict value becomes nested pair rows."""
+    box = QFrame()
+    box.setObjectName("pair")
+    box.setStyleSheet(
+        "QFrame#pair { border: 1px solid rgba(107,114,128,0.45); border-radius: 8px; }"
+    )
+    lay = QVBoxLayout(box)
+
+    head = QHBoxLayout()
+    formal_lbl = QLabel(formal)
+    formal_lbl.setStyleSheet(f"color: {colors['text']}; font-weight: bold;")
+    stored_lbl = QLabel(stored)
+    stored_lbl.setLayoutDirection(Qt.LeftToRight)
+    stored_lbl.setStyleSheet(_BADGE)
+    head.addWidget(formal_lbl)
+    head.addWidget(stored_lbl)
+    head.addStretch(1)
+    lay.addLayout(head)
+
+    if isinstance(value, dict) and value:
+        for key, inner in value.items():
+            lay.addWidget(
+                _pair_row((labels or {}).get(key, key), str(key), inner, colors)
+            )
+    else:
+        if isinstance(value, (dict, list)):
+            text = json.dumps(value, ensure_ascii=False, indent=2, default=str)
+        else:
+            text = str(value) if value not in (None, "") else "—"
+        val = QLabel(text)
+        val.setWordWrap(True)
+        val.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        val.setStyleSheet(f"color: {colors['text']};")
+        lay.addWidget(val)
+
+    return box
+
+
+def _open_audit_log_details(table: QTableView, parent: QWidget, columns: list[str]):
+    """Show audit/debt details as (formal name, stored name, value) cards."""
+    values = _selected_row(table)
     if not values:
         _message("warning", "تنبيه", "اختر سجلًا أولًا لعرض تفاصيله.", parent)
         return
 
-    json_columns = {
-        index
-        for index, heading in enumerate(columns)
-        if "JSON" in str(heading).upper()
-    }
+    # debt_log and audit_log share the same column layout
+    fields = AUDIT_FIELDS if len(columns) == len(AUDIT_FIELDS) else ()
+    entity = str(values[fields.index("entity")] or "") if fields else ""
+    labels = _json_labels(entity)
 
-    is_debt_log = bool(json_columns)
-
-    details = {}
-
-    for index, heading in enumerate(columns):
-        value = values[index] if index < len(values) else ""
-
-        if index in json_columns and value:
-            try:
-                value = json.loads(value)
-            except (TypeError, ValueError):
-                pass
-
-        details[str(heading)] = value
-
-    title = (
-        "تفاصيل سجل حركة الديون"
-        if is_debt_log
-        else "تفاصيل سجل التدقيق"
-    )
-
+    is_debt_log = any("JSON" in str(c).upper() for c in columns)
+    title = "تفاصيل سجل حركة الديون" if is_debt_log else "تفاصيل سجل التدقيق"
     colors = _appearance_colors()
 
     win = QDialog(parent)
@@ -850,32 +895,35 @@ def _open_audit_log_details(
     win.resize(950, 700)
     win.setMinimumSize(650, 450)
     win.setLayoutDirection(Qt.RightToLeft)
-    win.setStyleSheet(
-        f"QDialog {{ background: {colors['bg']}; color: {colors['text']}; }}"
-    )
+    win.setStyleSheet(f"QDialog {{ background: {colors['bg']}; color: {colors['text']}; }}")
 
     layout = QVBoxLayout(win)
     layout.addWidget(_label(title, win, size=20, bold=True))
 
-    text_box = QPlainTextEdit(win)
-    text_box.setFont(QFont("Consolas", 11))
-    text_box.setPlainText(
-        json.dumps(details, ensure_ascii=False, indent=2, default=str)
+    content = QWidget()
+    content_layout = QVBoxLayout(content)
+    for i, heading in enumerate(columns):
+        value = values[i] if i < len(values) else ""
+        if fields and fields[i] in ("old_values", "new_values") and value:
+            try:
+                value = json.loads(value)
+            except (TypeError, ValueError):
+                pass
+        stored = fields[i] if fields else str(heading)
+        content_layout.addWidget(_pair_row(str(heading), stored, value, colors, labels))
+    content_layout.addStretch(1)
+
+    scroll = QScrollArea(win)
+    scroll.setWidgetResizable(True)
+    scroll.setFrameShape(QFrame.NoFrame)
+    scroll.setWidget(content)
+    layout.addWidget(scroll, 1)
+
+    layout.addWidget(
+        _button(win, "إغلاق", win.accept, color="#6b7280", hover="#555e6b", width=120),
+        0,
+        Qt.AlignHCenter,
     )
-    text_box.setReadOnly(True)
-
-    layout.addWidget(text_box, 1)
-
-    close_button = _button(
-        win,
-        "إغلاق",
-        win.accept,
-        color="#6b7280",
-        hover="#555e6b",
-        width=120,
-    )
-
-    layout.addWidget(close_button, 0, Qt.AlignHCenter)
     win.exec()
 
 
@@ -1860,6 +1908,20 @@ def open_sells_admin():
 def open_users_controll():
     return open_resource_window("users")
 
+def open_admin_module(resource: str):
+    if resource == "raw_materials":
+        return open_raw_materials_window(
+            _root,
+            on_change=_refresh_dashboard
+        )
+
+    if resource == "product_bom":
+        return open_product_bom_window(
+            _root,
+            on_change=_refresh_dashboard
+        )
+
+    return open_resource_window(resource)
 
 def open_admin(root: QWidget):
     """Build and mount the native PySide6 admin dashboard."""
@@ -1912,7 +1974,9 @@ def open_admin(root: QWidget):
                 f"QPushButton {{ text-align: left; color: {colors['text']}; background: transparent; border: 0; padding: 5px 8px; }}"
                 f"QPushButton:hover {{ background: {colors['border']}; border-radius: 5px; }}"
             )
-            button.clicked.connect(lambda _checked=False, r=resource: open_resource_window(r))
+            button.clicked.connect(
+                lambda _checked=False, r=resource: open_admin_module(r)
+            )
             nav_layout.addWidget(button)
     nav_layout.addStretch(1)
     nav_area.setWidget(nav_widget)

@@ -190,7 +190,10 @@ def _post_journal(
     total_debit = sum(line["debit"] for line in normalized)
     total_credit = sum(line["credit"] for line in normalized)
     if total_debit <= 0 or total_debit != total_credit:
-        raise ValueError(f"القيد غير متوازن: المدين {total_debit}، الدائن {total_credit}")
+        raise ValueError(
+            f"القيد غير متوازن: المدين {minor_to_money(total_debit)}، "
+            f"الدائن {minor_to_money(total_credit)}"
+        )
 
     number = _next_number(c, "JOURNAL")
     c.execute(
@@ -1287,12 +1290,18 @@ def export_cashier_sale_to_excel(sale_id: int, shift_id: int | None = None) -> s
         (sale_id,),
     )
 
+    # Fetch the currency precision once; pass it to minor_to_money so it does
+    # not query the settings table for every value.
     decimals = get_currency_decimals()
-    factor = Decimal(10) ** decimals
     money_format = "#,##0" + ("." + ("0" * decimals) if decimals else "")
 
+    def money(minor: Any) -> str:
+        """Display string, e.g. 1050 -> '10.50'."""
+        return minor_to_money(int(minor or 0), decimals)
+
     def major(minor: Any) -> float:
-        return float(Decimal(int(minor or 0)) / factor)
+        """Numeric value for Excel cells so sums and number formats still work."""
+        return float(money(minor))
 
     def qty_text(value: Any) -> str:
         return format(Decimal(str(value or 0)).normalize(), "f")
@@ -1314,10 +1323,10 @@ def export_cashier_sale_to_excel(sale_id: int, shift_id: int | None = None) -> s
             identifiers.append(f"باركود {safe_text(barcode)}")
         item_lines.append(
             f"{safe_text(name)} ({' | '.join(identifiers)}) — "
-            f"الكمية: {qty_text(qty)}؛ سعر الوحدة: {major(unit_price):.{decimals}f}؛ "
-            f"الخصم: {major(discount):.{decimals}f}؛ "
-            f"الضريبة: {major(tax_amount):.{decimals}f}؛ "
-            f"إجمالي السطر: {major(line_total):.{decimals}f}"
+            f"الكمية: {qty_text(qty)}؛ سعر الوحدة: {money(unit_price)}؛ "
+            f"الخصم: {money(discount)}؛ "
+            f"الضريبة: {money(tax_amount)}؛ "
+            f"إجمالي السطر: {money(line_total)}"
         )
     item_details = safe_text("\n".join(item_lines) if item_lines else "لا توجد تفاصيل أصناف")
     incoming_paid = sum(
@@ -1326,7 +1335,7 @@ def export_cashier_sale_to_excel(sale_id: int, shift_id: int | None = None) -> s
         if str(payment[4]).upper() == "IN"
     )
     payment_details = safe_text("\n".join(
-        f"{safe_text(payment[0])} — {safe_text(payment[1])}: {major(payment[3]):.{decimals}f}"
+        f"{safe_text(payment[0])} — {safe_text(payment[1])}: {money(payment[3])}"
         for payment in payments
     ) or "—")
     remaining = max(0, int(sale[11] or 0) - incoming_paid)
