@@ -517,40 +517,101 @@ def get_resource_record(resource: str, record_id: int | str):
 
 
 def get_product_price_summary(product_id: int) -> dict[str, Any] | None:
-    """Return a product's live BOM calculation and effective prices.
+    """Return product pricing information with monetary values in major units."""
 
-    All monetary values in the returned mapping are formatted major-unit strings.
-    ``calculated_bom_amount`` includes raw-material cost plus each raw material's
-    fixed per-unit profit. ``effective_sell_price`` additionally includes the
-    product's fixed ``additional_cost`` when sell_price_mode is ``bom``.
-    """
-    product_id = int(product_id)
+    try:
+        product_id = int(product_id)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("product_id must be a positive integer.") from exc
+
     if product_id <= 0:
-        raise ValueError("معرف المنتج يجب أن يكون رقمًا موجبًا")
-    fields = (
-        "product_id", "name", "material_cost", "material_profit",
-        "calculated_bom_amount", "additional_cost", "calculated_sell_price",
-        "effective_cost_price", "effective_sell_price", "bom_line_count",
-        "cost_price_mode", "sell_price_mode",
+        raise ValueError("product_id must be a positive integer.")
+
+    columns = (
+        "product_id",
+        "name",
+        "cost_price_mode",
+        "sell_price_mode",
+        "manual_cost_price",
+        "manual_sell_price",
+        "additional_cost",
+        "additional_profit",
+        "bom_line_count",
+        "material_cost",
+        "material_profit",
+        "calculated_bom_amount",
+        "calculated_sell_price",
+        "effective_cost_price",
+        "effective_sell_price",
     )
-    row = _fetch_one(
-        "SELECT product_id,name,material_cost,material_profit,calculated_bom_amount,"
-        "additional_cost,calculated_sell_price,effective_cost_price,effective_sell_price,"
-        "bom_line_count,cost_price_mode,sell_price_mode "
-        "FROM product_price_summary WHERE product_id=%s",
+
+    row = db.fetch_one(
+        """
+        SELECT
+            product_id,
+            name,
+
+            cost_price_mode,
+            sell_price_mode,
+
+            manual_cost_price,
+            manual_sell_price,
+
+            additional_cost,
+            additional_profit,
+
+            bom_line_count,
+
+            calculated_material_cost
+                AS material_cost,
+
+            calculated_raw_material_profit
+                AS material_profit,
+
+            calculated_bom_base_price
+                AS calculated_bom_amount,
+
+            calculated_bom_price
+                AS calculated_sell_price,
+
+            effective_cost_price,
+            effective_sell_price
+
+        FROM product_price_summary
+
+        WHERE product_id = %s
+        """,
         (product_id,),
     )
+
     if row is None:
         return None
-    result = dict(row) if isinstance(row, Mapping) else dict(zip(fields, row))
-    decimals = get_currency_decimals()
-    for key in (
-        "material_cost", "material_profit", "calculated_bom_amount",
-        "additional_cost", "calculated_sell_price", "effective_cost_price",
+
+    result = (
+        dict(row)
+        if isinstance(row, Mapping)
+        else dict(zip(columns, row))
+    )
+
+    money_fields = (
+        "manual_cost_price",
+        "manual_sell_price",
+        "additional_cost",
+        "additional_profit",
+        "material_cost",
+        "material_profit",
+        "calculated_bom_amount",
+        "calculated_sell_price",
+        "effective_cost_price",
         "effective_sell_price",
-    ):
-        if result.get(key) is not None:
-            result[key] = minor_to_money(result[key], decimals)
+    )
+
+    decimals = get_currency_decimals()
+
+    for field in money_fields:
+        if result.get(field) is not None:
+            result[field] = minor_to_money(result[field], decimals)
+
     return result
 
 
@@ -1600,18 +1661,51 @@ def export_shifts_excel(file_path: str | os.PathLike[str]) -> int:
     return _write_excel(file_path, rows, RESOURCE_CONFIG["cash_shifts"]["columns"], "ورديات الخزينة",
                         money_columns=(4, 5, 6))
 
-
 class RawMaterialService:
     """CRUD for raw materials. Monetary values cross the API in major units."""
 
-    _FIELDS = {"sku", "name", "description", "unit_id", "unit_cost", "profit", "is_active"}
+    _FIELDS = {
+        "sku",
+        "name",
+        "description",
+        "unit_id",
+        "unit_cost",
+        "unit_profit",
+        "is_active",
+    }
+
     _SELECT = """
-        SELECT rm.id,rm.sku,rm.name,rm.description,rm.unit_id,u.name AS unit_name,
-               u.symbol AS unit_symbol,rm.unit_cost,rm.profit,rm.is_active,rm.created_at,rm.updated_at
-        FROM raw_materials rm INNER JOIN units u ON u.id=rm.unit_id
+        SELECT
+            rm.id,
+            rm.sku,
+            rm.name,
+            rm.description,
+            rm.unit_id,
+            u.name AS unit_name,
+            u.symbol AS unit_symbol,
+            rm.unit_cost,
+            rm.unit_profit,
+            rm.is_active,
+            rm.created_at,
+            rm.updated_at
+        FROM raw_materials rm
+        INNER JOIN units u ON u.id = rm.unit_id
     """
-    _COLUMNS = ("id", "sku", "name", "description", "unit_id", "unit_name", "unit_symbol",
-                "unit_cost", "profit", "is_active", "created_at", "updated_at")
+
+    _COLUMNS = (
+        "id",
+        "sku",
+        "name",
+        "description",
+        "unit_id",
+        "unit_name",
+        "unit_symbol",
+        "unit_cost",
+        "unit_profit",
+        "is_active",
+        "created_at",
+        "updated_at",
+    )
 
     def __init__(self, database=None):
         self.db = database if database is not None else db
@@ -1620,118 +1714,244 @@ class RawMaterialService:
     def _as_dict(row: Any, decimals: int | None = None) -> dict[str, Any] | None:
         if row is None:
             return None
-        record = dict(row) if isinstance(row, Mapping) else dict(zip(RawMaterialService._COLUMNS, row))
-        for field in ("unit_cost", "profit"):
+
+        record = (
+            dict(row)
+            if isinstance(row, Mapping)
+            else dict(zip(RawMaterialService._COLUMNS, row))
+        )
+
+        for field in ("unit_cost", "unit_profit"):
             if record.get(field) is not None:
                 record[field] = minor_to_money(record[field], decimals)
+
         return record
 
     @staticmethod
     def _validate_id(value: Any, field_name: str = "id") -> int:
         if isinstance(value, bool):
             raise ValueError(f"{field_name} must be a positive integer.")
+
         try:
             result = int(value)
         except (TypeError, ValueError) as exc:
-            raise ValueError(f"{field_name} must be a positive integer.") from exc
+            raise ValueError(
+                f"{field_name} must be a positive integer."
+            ) from exc
+
         if result <= 0:
             raise ValueError(f"{field_name} must be a positive integer.")
+
         return result
 
     @staticmethod
-    def _normalize_data(data: Mapping[str, Any], *, partial: bool) -> dict[str, Any]:
+    def _normalize_data(
+        data: Mapping[str, Any],
+        *,
+        partial: bool,
+    ) -> dict[str, Any]:
+
         if not isinstance(data, Mapping):
             raise TypeError("data must be a mapping, for example a dict.")
+
         unknown = set(data) - RawMaterialService._FIELDS
+
         if unknown:
-            raise ValueError(f"Unknown raw material field(s): {', '.join(sorted(unknown))}")
+            raise ValueError(
+                f"Unknown raw material field(s): {', '.join(sorted(unknown))}"
+            )
+
         values = dict(data)
+
         if not partial and "name" not in values:
             raise ValueError("name is required.")
+
         if not partial and "unit_id" not in values:
             raise ValueError("unit_id is required.")
+
         if "name" in values:
             values["name"] = str(values["name"]).strip()
+
             if not values["name"]:
                 raise ValueError("name cannot be empty.")
+
         if "sku" in values:
-            values["sku"] = str(values["sku"]).strip() or None if values["sku"] is not None else None
+            values["sku"] = (
+                str(values["sku"]).strip() or None
+                if values["sku"] is not None
+                else None
+            )
+
         if "description" in values:
-            values["description"] = str(values["description"]).strip() or None if values["description"] is not None else None
+            values["description"] = (
+                str(values["description"]).strip() or None
+                if values["description"] is not None
+                else None
+            )
+
         if "unit_id" in values:
-            values["unit_id"] = RawMaterialService._validate_id(values["unit_id"], "unit_id")
-        for money_field in ("unit_cost", "profit"):
+            values["unit_id"] = RawMaterialService._validate_id(
+                values["unit_id"],
+                "unit_id",
+            )
+
+        # API accepts major currency units; database stores minor units.
+        for money_field in ("unit_cost", "unit_profit"):
             if money_field in values:
                 amount = money_to_minor(values[money_field])
+
                 if amount < 0:
                     raise ValueError(f"{money_field} cannot be negative.")
+
                 values[money_field] = amount
+
         if "is_active" in values:
             active = values["is_active"]
+
             if active not in (True, False, 0, 1):
                 raise ValueError("is_active must be True/False or 1/0.")
+
             values["is_active"] = int(bool(active))
+
         return values
 
     def create(self, data: Mapping[str, Any]) -> int:
         values = self._normalize_data(data, partial=False)
+
         values.setdefault("sku", None)
         values.setdefault("description", None)
         values.setdefault("unit_cost", 0)
-        values.setdefault("profit", 0)
+        values.setdefault("unit_profit", 0)
         values.setdefault("is_active", 1)
-        columns = ("sku", "name", "description", "unit_id", "unit_cost", "profit", "is_active")
-        sql = f"INSERT INTO raw_materials ({', '.join(columns)}) VALUES ({', '.join(['%s'] * len(columns))})"
+
+        columns = (
+            "sku",
+            "name",
+            "description",
+            "unit_id",
+            "unit_cost",
+            "unit_profit",
+            "is_active",
+        )
+
+        sql = f"""
+            INSERT INTO raw_materials ({', '.join(columns)})
+            VALUES ({', '.join(['%s'] * len(columns))})
+        """
+
         with self.db.transaction() as cursor:
-            cursor.execute(sql, tuple(values[column] for column in columns))
+            cursor.execute(
+                sql,
+                tuple(values[column] for column in columns),
+            )
+
             return int(cursor.lastrowid)
 
     def get_by_id(self, material_id: int) -> dict[str, Any] | None:
         material_id = self._validate_id(material_id, "material_id")
-        row = self.db.fetch_one(f"{self._SELECT} WHERE rm.id=%s", (material_id,))
+
+        row = self.db.fetch_one(
+            f"{self._SELECT} WHERE rm.id = %s",
+            (material_id,),
+        )
+
         return self._as_dict(row, get_currency_decimals())
 
-    def get_all(self, *, active_only: bool | None = None, search: str | None = None,
-                unit_id: int | None = None) -> list[dict[str, Any]]:
-        conditions, params = [], []
+    def get_all(
+        self,
+        *,
+        active_only: bool | None = None,
+        search: str | None = None,
+        unit_id: int | None = None,
+    ) -> list[dict[str, Any]]:
+
+        conditions = []
+        params = []
+
         if active_only is not None:
             if active_only not in (True, False, 0, 1):
                 raise ValueError("active_only must be True, False, or None.")
-            conditions.append("rm.is_active=%s")
+
+            conditions.append("rm.is_active = %s")
             params.append(int(bool(active_only)))
+
         if search:
             term = f"%{str(search).strip()}%"
-            conditions.append("(rm.name LIKE %s OR rm.sku LIKE %s OR rm.description LIKE %s)")
+            conditions.append(
+                "(rm.name LIKE %s OR rm.sku LIKE %s OR rm.description LIKE %s)"
+            )
             params.extend((term, term, term))
+
         if unit_id is not None:
-            conditions.append("rm.unit_id=%s")
+            conditions.append("rm.unit_id = %s")
             params.append(self._validate_id(unit_id, "unit_id"))
-        sql = self._SELECT + (" WHERE " + " AND ".join(conditions) if conditions else "") + " ORDER BY rm.name,rm.id"
+
+        sql = self._SELECT
+
+        if conditions:
+            sql += " WHERE " + " AND ".join(conditions)
+
+        sql += " ORDER BY rm.name, rm.id"
+
         rows = self.db.fetch_all(sql, tuple(params)) or []
+
         decimals = get_currency_decimals()
-        return [self._as_dict(row, decimals) for row in rows]
+
+        return [
+            self._as_dict(row, decimals)
+            for row in rows
+        ]
 
     def update(self, material_id: int, data: Mapping[str, Any]) -> bool:
         material_id = self._validate_id(material_id, "material_id")
+
         values = self._normalize_data(data, partial=True)
+
         if not values:
             raise ValueError("At least one field must be supplied for update.")
-        assignments = ", ".join(f"{field}=%s" for field in values)
+
+        assignments = ", ".join(
+            f"{field} = %s"
+            for field in values
+        )
+
         with self.db.transaction() as cursor:
-            cursor.execute("SELECT 1 FROM raw_materials WHERE id=%s", (material_id,))
+            cursor.execute(
+                "SELECT 1 FROM raw_materials WHERE id = %s",
+                (material_id,),
+            )
+
             if cursor.fetchone() is None:
                 return False
-            cursor.execute(f"UPDATE raw_materials SET {assignments} WHERE id=%s",
-                           tuple(values.values()) + (material_id,))
+
+            cursor.execute(
+                f"UPDATE raw_materials SET {assignments} WHERE id = %s",
+                tuple(values.values()) + (material_id,),
+            )
+
             return True
 
     def delete(self, material_id: int) -> bool:
         material_id = self._validate_id(material_id, "material_id")
+
         with self.db.transaction() as cursor:
-            cursor.execute("UPDATE raw_materials SET is_active=0 WHERE id=%s AND is_active<>0", (material_id,))
+            cursor.execute(
+                """
+                UPDATE raw_materials
+                SET is_active = 0
+                WHERE id = %s AND is_active <> 0
+                """,
+                (material_id,),
+            )
+
             if cursor.rowcount > 0:
                 return True
-            cursor.execute("SELECT 1 FROM raw_materials WHERE id=%s", (material_id,))
+
+            cursor.execute(
+                "SELECT 1 FROM raw_materials WHERE id = %s",
+                (material_id,),
+            )
+
             return cursor.fetchone() is not None
 
     def deactivate(self, material_id: int) -> bool:
@@ -1741,34 +1961,106 @@ class RawMaterialService:
 class ProductBOMService:
     """CRUD for finished-product BOM lines; costs returned by reads are formatted."""
 
-    _FIELDS = {"product_id", "raw_material_id", "quantity"}
+    _FIELDS = {
+    "product_id",
+    "raw_material_id",
+    "quantity",
+    "dynamic_entry",
+    }
+
+    _REQUIRED_FIELDS = {
+        "product_id",
+        "raw_material_id",
+        "quantity",
+    }
     _SELECT = """
-        SELECT pb.id,pb.product_id,p.name AS product_name,pb.raw_material_id,
-               rm.name AS raw_material_name,pb.quantity,rm.unit_id,u.name AS unit_name,
-               u.symbol AS unit_symbol,rm.unit_cost,rm.profit AS unit_profit,
-               ROUND(pb.quantity*rm.unit_cost,0) AS line_material_cost,
-               ROUND(pb.quantity*rm.profit,0) AS line_profit,
-               ROUND(pb.quantity*(rm.unit_cost+rm.profit),0) AS line_bom_amount,
-               pb.created_at,pb.updated_at
-        FROM product_bom pb INNER JOIN products p ON p.id=pb.product_id
-        INNER JOIN raw_materials rm ON rm.id=pb.raw_material_id
-        INNER JOIN units u ON u.id=rm.unit_id
+        SELECT
+            pb.id,
+            pb.product_id,
+            p.name AS product_name,
+
+            pb.raw_material_id,
+            rm.name AS raw_material_name,
+
+            pb.quantity,
+            pb.dynamic_entry,
+
+            rm.unit_id,
+            u.name AS unit_name,
+            u.symbol AS unit_symbol,
+
+            rm.unit_cost,
+            rm.unit_profit,
+
+            ROUND(pb.quantity * rm.unit_cost, 0) AS line_material_cost,
+
+            ROUND(pb.quantity * rm.unit_profit, 0) AS line_profit,
+
+            ROUND(
+                pb.quantity * (rm.unit_cost + rm.unit_profit),
+                0
+            ) AS line_bom_amount,
+
+            pb.created_at,
+            pb.updated_at
+
+        FROM product_bom pb
+
+        INNER JOIN products p
+            ON p.id = pb.product_id
+
+        INNER JOIN raw_materials rm
+            ON rm.id = pb.raw_material_id
+
+        INNER JOIN units u
+            ON u.id = rm.unit_id
     """
-    _COLUMNS = ("id", "product_id", "product_name", "raw_material_id", "raw_material_name",
-                "quantity", "unit_id", "unit_name", "unit_symbol", "unit_cost", "unit_profit",
-                "line_material_cost", "line_profit", "line_bom_amount", "created_at", "updated_at")
+    _COLUMNS = (
+        "id",
+        "product_id",
+        "product_name",
+        "raw_material_id",
+        "raw_material_name",
+        "quantity",
+        "dynamic_entry",
+        "unit_id",
+        "unit_name",
+        "unit_symbol",
+        "unit_cost",
+        "unit_profit",
+        "line_material_cost",
+        "line_profit",
+        "line_bom_amount",
+        "created_at",
+        "updated_at",
+    )
 
     def __init__(self, database=None):
         self.db = database if database is not None else db
 
     @staticmethod
-    def _as_dict(row: Any, decimals: int | None = None) -> dict[str, Any] | None:
+    def _as_dict(row: Any, decimals: int | None = None):
         if row is None:
             return None
-        record = dict(row) if isinstance(row, Mapping) else dict(zip(ProductBOMService._COLUMNS, row))
-        for field in ("unit_cost", "unit_profit", "line_material_cost", "line_profit", "line_bom_amount"):
+
+        record = (
+            dict(row)
+            if isinstance(row, Mapping)
+            else dict(zip(ProductBOMService._COLUMNS, row))
+        )
+
+        record["dynamic_entry"] = bool(record["dynamic_entry"])
+
+        for field in (
+            "unit_cost",
+            "unit_profit",
+            "line_material_cost",
+            "line_profit",
+            "line_bom_amount",
+        ):
             if record.get(field) is not None:
                 record[field] = minor_to_money(record[field], decimals)
+
         return record
 
     @staticmethod
@@ -1797,21 +2089,43 @@ class ProductBOMService:
 
     @classmethod
     def _normalize_data(cls, data: Mapping[str, Any], *, partial: bool) -> dict[str, Any]:
+        
         if not isinstance(data, Mapping):
             raise TypeError("data must be a mapping, for example a dict.")
+        
         unknown = set(data) - cls._FIELDS
+        
         if unknown:
             raise ValueError(f"Unknown BOM field(s): {', '.join(sorted(unknown))}")
         values = dict(data)
+        
+        
         if not partial:
-            missing = cls._FIELDS - set(values)
+            missing = cls._REQUIRED_FIELDS - set(values)
             if missing:
                 raise ValueError(f"Missing required BOM field(s): {', '.join(sorted(missing))}")
+        
+        
         for field in ("product_id", "raw_material_id"):
             if field in values:
                 values[field] = cls._validate_id(values[field], field)
+        
+        
         if "quantity" in values:
             values["quantity"] = cls._validate_quantity(values["quantity"])
+
+
+        if "dynamic_entry" in values:
+            value = values["dynamic_entry"]
+
+            if isinstance(value, bool):
+                values["dynamic_entry"] = int(value)
+
+            elif value in (0, 1, "0", "1"):
+                values["dynamic_entry"] = int(value)
+
+            else:
+                raise ValueError("dynamic_entry must be True/False or 1/0.")
         return values
 
     @staticmethod
@@ -1825,15 +2139,41 @@ class ProductBOMService:
 
     def create(self, data: Mapping[str, Any]) -> int:
         values = self._normalize_data(data, partial=False)
+        values.setdefault("dynamic_entry", 0)
+
         with self.db.transaction() as cursor:
-            self._ensure_references_are_active(cursor, values["product_id"], values["raw_material_id"])
-            cursor.execute("INSERT INTO product_bom(product_id,raw_material_id,quantity) VALUES(%s,%s,%s)",
-                           (values["product_id"], values["raw_material_id"], values["quantity"]))
+            self._ensure_references_are_active(
+                cursor,
+                values["product_id"],
+                values["raw_material_id"],
+            )
+
+            cursor.execute(
+                """
+                INSERT INTO product_bom (
+                    product_id,
+                    raw_material_id,
+                    quantity,
+                    dynamic_entry
+                )
+                VALUES (%s, %s, %s, %s)
+                """,
+                (
+                    values["product_id"],
+                    values["raw_material_id"],
+                    values["quantity"],
+                    values["dynamic_entry"],
+                ),
+            )
+
             return int(cursor.lastrowid)
 
     def get_by_id(self, bom_line_id: int) -> dict[str, Any] | None:
+
         bom_line_id = self._validate_id(bom_line_id, "bom_line_id")
+        
         row = self.db.fetch_one(f"{self._SELECT} WHERE pb.id=%s", (bom_line_id,))
+        
         return self._as_dict(row, get_currency_decimals())
 
     def get_for_product(self, product_id: int) -> list[dict[str, Any]]:
@@ -1844,41 +2184,107 @@ class ProductBOMService:
 
     def get_all(self, *, product_id: int | None = None,
                 raw_material_id: int | None = None) -> list[dict[str, Any]]:
+        
         conditions, params = [], []
+        
         if product_id is not None:
+        
             conditions.append("pb.product_id=%s")
+        
             params.append(self._validate_id(product_id, "product_id"))
+        
         if raw_material_id is not None:
+        
             conditions.append("pb.raw_material_id=%s")
+        
             params.append(self._validate_id(raw_material_id, "raw_material_id"))
+        
         sql = self._SELECT + (" WHERE " + " AND ".join(conditions) if conditions else "") + " ORDER BY p.name,rm.name,pb.id"
+        
         rows = self.db.fetch_all(sql, tuple(params)) or []
+        
         decimals = get_currency_decimals()
+        
         return [self._as_dict(row, decimals) for row in rows]
 
     def update(self, bom_line_id: int, data: Mapping[str, Any]) -> bool:
+        
         bom_line_id = self._validate_id(bom_line_id, "bom_line_id")
+        
         values = self._normalize_data(data, partial=True)
+        
         if not values:
+        
             raise ValueError("At least one field must be supplied for update.")
+        
         with self.db.transaction() as cursor:
-            cursor.execute("SELECT product_id,raw_material_id,quantity FROM product_bom WHERE id=%s FOR UPDATE",
+        
+            cursor.execute("SELECT product_id,raw_material_id,quantity, dynamic_entry FROM product_bom WHERE id=%s FOR UPDATE",
                            (bom_line_id,))
+        
             current = cursor.fetchone()
+            
             if current is None:
+            
                 return False
+            
             if isinstance(current, Mapping):
-                product_id, raw_material_id, quantity = current["product_id"], current["raw_material_id"], current["quantity"]
+                current_values = {
+                    "product_id": current["product_id"],
+                    "raw_material_id": current["raw_material_id"],
+                    "quantity": current["quantity"],
+                    "dynamic_entry": current["dynamic_entry"],
+                }
             else:
-                product_id, raw_material_id, quantity = current
-            product_id = values.get("product_id", product_id)
-            raw_material_id = values.get("raw_material_id", raw_material_id)
-            quantity = values.get("quantity", quantity)
-            self._ensure_references_are_active(cursor, product_id, raw_material_id)
-            quantity = self._validate_quantity(quantity)
-            cursor.execute("UPDATE product_bom SET product_id=%s,raw_material_id=%s,quantity=%s WHERE id=%s",
-                           (product_id, raw_material_id, quantity, bom_line_id))
+                current_values = dict(
+                    zip(
+                        ("product_id", "raw_material_id", "quantity", "dynamic_entry"),
+                        current,
+                    )
+                )
+
+            updated = {**current_values, **values}
+
+            
+            self._ensure_references_are_active(cursor, updated["product_id"],
+            updated["raw_material_id"],)
+            
+            updated["quantity"] = self._validate_quantity(
+                updated["quantity"]
+            )
+
+
+            
+            cursor.execute(
+                """
+                UPDATE product_bom
+                SET
+                    product_id = %s,
+                    raw_material_id = %s,
+                    quantity = %s,
+                    dynamic_entry = %s
+                WHERE id = %s
+                """,
+                (
+                    updated["product_id"],
+                    updated["raw_material_id"],
+                    updated["quantity"],
+                    updated["dynamic_entry"],
+                    bom_line_id,
+                ),
+            )
+
             return True
+
+    def get_dynamic_for_product(self, product_id: int) -> list[dict[str, Any]]:
+        """Return only BOM components that require quantity input at checkout."""
+        lines = self.get_for_product(product_id)
+
+        return [
+            line
+            for line in lines
+            if line["dynamic_entry"]
+        ]
 
     def delete(self, bom_line_id: int) -> bool:
         bom_line_id = self._validate_id(bom_line_id, "bom_line_id")

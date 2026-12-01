@@ -61,10 +61,11 @@ from Services.cashier_service import (
     remove_customer_debt,
     update_customer_debt,
 )
-
+from Services.admin_service import ProductBOMService
 
 WALK_IN_LABEL = "عميل نقدي"
 
+product_bom_service = ProductBOMService()
 
 def _valid_hex(color: Any) -> str | None:
     value = (color or "").strip()
@@ -689,55 +690,549 @@ def build_sell_ui(parent: QWidget, username: str):
         product_id = cart_model.product_id_at(index.row())
         return product_id if product_id in cart else None
 
-    def ask_product_quantity(product: tuple, on_confirm: Callable | None = None):
-        dialog = _new_dialog(top, "تحديد الكمية", palette, (360, 220))
+    def ask_product_quantity(
+        product: tuple,
+        on_confirm: Callable | None = None,
+    ):
+        dialog = _new_dialog(
+            top,
+            "تحديد الكمية",
+            palette,
+            (360, 220),
+        )
+
         layout = QVBoxLayout(dialog)
         layout.setContentsMargins(16, 14, 16, 14)
-        layout.addWidget(_make_label(dialog, f"المنتج: {product[1]}", palette, size=13, bold=True, wrap=True))
-        layout.addWidget(_make_label(dialog, "أدخل الكمية المطلوبة:", palette, size=12))
-        quantity_entry = _style_line_edit(QLineEdit(dialog), palette, height=38, align=Qt.AlignCenter)
+
+        layout.addWidget(
+            _make_label(
+                dialog,
+                f"المنتج: {product[1]}",
+                palette,
+                size=13,
+                bold=True,
+                wrap=True,
+            )
+        )
+
+        layout.addWidget(
+            _make_label(
+                dialog,
+                "أدخل الكمية المطلوبة:",
+                palette,
+                size=12,
+            )
+        )
+
+        quantity_entry = _style_line_edit(
+            QLineEdit(dialog),
+            palette,
+            height=38,
+            align=Qt.AlignCenter,
+        )
         quantity_entry.setText("1")
         layout.addWidget(quantity_entry)
+
         buttons = QHBoxLayout()
-        add_to_cart_button = _make_button(dialog, "إضافة للسلة", kind="primary", palette=palette)
-        cancel_button = _make_button(dialog, "إلغاء", kind="neutral", palette=palette)
+
+        add_to_cart_button = _make_button(
+            dialog,
+            "متابعة",
+            kind="primary",
+            palette=palette,
+        )
+
+        cancel_button = _make_button(
+            dialog,
+            "إلغاء",
+            kind="neutral",
+            palette=palette,
+        )
+
         buttons.addWidget(add_to_cart_button)
         buttons.addStretch(1)
         buttons.addWidget(cancel_button)
+
         layout.addLayout(buttons)
 
         def confirm_quantity():
             try:
                 quantity = _quantity(quantity_entry.text())
             except ValueError as exc:
-                _message("error", "كمية غير صحيحة", str(exc), dialog)
+                _message(
+                    "error",
+                    "كمية غير صحيحة",
+                    str(exc),
+                    dialog,
+                )
                 quantity_entry.setFocus()
                 return
+
             dialog.accept()
+
+            # Open the raw-material quantity dialog after confirming
+            # the finished-product quantity.
+            dynamic_quantities = ask_dynamic_bom_quantities(
+                product,
+                quantity,
+            )
+
+            # None means the cashier cancelled the dynamic-entry dialog.
+            if dynamic_quantities is None:
+                return
+
             if on_confirm is not None:
-                on_confirm(product, _qty_text(quantity))
+                on_confirm(
+                    product,
+                    _qty_text(quantity),
+                    dynamic_quantities,
+                )
             else:
-                add_product_to_cart(product, _qty_text(quantity))
+                add_product_to_cart(
+                    product,
+                    _qty_text(quantity),
+                    dynamic_quantities,
+                )
 
         add_to_cart_button.clicked.connect(confirm_quantity)
         cancel_button.clicked.connect(dialog.reject)
         quantity_entry.returnPressed.connect(confirm_quantity)
+
         dialog.exec()
 
-    def add_product_to_cart(product: tuple, raw_qty: Any = "1"):
+    def decimal_text(value: Decimal) -> str:
+        """Format a quantity without unnecessary trailing zeros."""
+        return format(value.normalize(), "f")
+
+    def ask_dynamic_bom_quantities(
+        product: tuple,
+        sale_quantity: Decimal,
+    ) -> dict[int, Decimal] | None:
+        """
+        Ask for actual per-unit quantities of dynamic BOM components.
+
+        Returns:
+            dict: BOM line ID -> actual quantity per finished-product unit.
+            {}:   The product has no dynamic components.
+            None: The cashier cancelled the dialog.
+        """
+        product_id = int(product[0])
+
+        try:
+            dynamic_lines = product_bom_service.get_dynamic_for_product(
+                product_id
+            )
+        except Exception as exc:
+            _message(
+                "error",
+                "تعذر تحميل مكونات المنتج",
+                str(exc),
+                top,
+            )
+            return None
+
+        if not dynamic_lines:
+            return {}
+
+        dialog = _new_dialog(
+            top,
+            f"كميات المواد الخام - {product[1]}",
+            palette,
+            (540, min(250 + len(dynamic_lines) * 90, 720)),
+        )
+
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
+
+        layout.addWidget(
+            _make_label(
+                dialog,
+                f"المنتج: {product[1]}",
+                palette,
+                size=15,
+                bold=True,
+            )
+        )
+
+        layout.addWidget(
+            _make_label(
+                dialog,
+                f"كمية المنتج المطلوب بيعها: {decimal_text(sale_quantity)}",
+                palette,
+                size=11,
+                color=palette["muted"],
+            )
+        )
+
+        info = _make_label(
+            dialog,
+            "أدخل الكمية الفعلية لكل وحدة من المنتج النهائي. "
+            "تم ملء الحقول بالكميات القياسية ويمكنك تعديلها.",
+            palette,
+            size=10,
+            wrap=True,
+            color=palette["muted"],
+        )
+        layout.addWidget(info)
+
+        scroll = QScrollArea(dialog)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }"
+        )
+
+        body = QWidget()
+        body.setLayoutDirection(Qt.RightToLeft)
+
+        form = QFormLayout(body)
+        form.setContentsMargins(8, 8, 8, 8)
+        form.setVerticalSpacing(15)
+
+        inputs: dict[int, QLineEdit] = {}
+
+        for line in dynamic_lines:
+            line_id = int(line["id"])
+            material_name = str(line["raw_material_name"])
+
+            unit = (
+                line.get("unit_symbol")
+                or line.get("unit_name")
+                or ""
+            )
+
+            standard_quantity = Decimal(str(line["quantity"]))
+
+            entry = _style_line_edit(
+                QLineEdit(body),
+                palette,
+                height=36,
+                align=Qt.AlignCenter,
+            )
+            entry.setText(decimal_text(standard_quantity))
+
+            usage_label = _make_label(
+                body,
+                "",
+                palette,
+                size=9,
+                color=palette["muted"],
+            )
+
+            inputs[line_id] = entry
+
+            def update_usage(
+                text: str,
+                label=usage_label,
+                selected_unit=unit,
+            ):
+                try:
+                    entered = Decimal(text.strip())
+
+                    if not entered.is_finite() or entered < 0:
+                        raise ValueError
+
+                    total_usage = entered * sale_quantity
+
+                    label.setText(
+                        f"إجمالي الاستهلاك لهذه الفاتورة: "
+                        f"{decimal_text(total_usage)} {selected_unit}"
+                    )
+
+                except (InvalidOperation, ValueError):
+                    label.setText("أدخل كمية صحيحة.")
+
+            entry.textChanged.connect(update_usage)
+            update_usage(entry.text())
+
+            field_widget = QWidget(body)
+            field_layout = QVBoxLayout(field_widget)
+            field_layout.setContentsMargins(0, 0, 0, 0)
+            field_layout.setSpacing(4)
+
+            field_layout.addWidget(entry)
+            field_layout.addWidget(usage_label)
+
+            material_label = _make_label(
+                body,
+                f"{material_name} ({unit})",
+                palette,
+                size=11,
+                bold=True,
+            )
+
+            form.addRow(material_label, field_widget)
+
+        scroll.setWidget(body)
+        layout.addWidget(scroll, 1)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+
+        result: dict[int, Decimal] = {}
+
+        def confirm() -> None:
+            values: dict[int, Decimal] = {}
+
+            for line in dynamic_lines:
+                line_id = int(line["id"])
+                field = inputs[line_id]
+
+                try:
+                    amount = Decimal(field.text().strip())
+
+                    if (
+                        not amount.is_finite()
+                        or amount < 0
+                        or amount.as_tuple().exponent < -6
+                    ):
+                        raise InvalidOperation
+
+                except (InvalidOperation, ValueError):
+                    _message(
+                        "warning",
+                        "كمية غير صحيحة",
+                        f"أدخل كمية صحيحة للمادة "
+                        f"{line['raw_material_name']}.\n"
+                        "يسمح بالصفر وبحد أقصى 6 منازل عشرية.",
+                        dialog,
+                    )
+                    field.setFocus()
+                    return
+
+                values[line_id] = amount
+
+            result.update(values)
+            dialog.accept()
+
+        confirm_button = _make_button(
+            dialog,
+            "تأكيد الكميات",
+            confirm,
+            kind="success",
+            palette=palette,
+        )
+
+        cancel_button = _make_button(
+            dialog,
+            "إلغاء",
+            dialog.reject,
+            kind="neutral",
+            palette=palette,
+        )
+
+        buttons.addWidget(confirm_button)
+        buttons.addWidget(cancel_button)
+
+        layout.addLayout(buttons)
+
+        if dialog.exec() != QDialog.Accepted:
+            return None
+
+        return result
+
+    def calculate_dynamic_product_price(
+        product: tuple,
+        dynamic_quantities: dict[int, Decimal],
+    ) -> tuple:
+        """
+        Calculate the BOM selling price for one finished-product unit.
+
+        Dynamic quantities replace standard quantities only for BOM lines
+        where dynamic_entry is enabled.
+
+        Money returned by ProductBOMService is in major units.
+        Convert it back to minor units exactly once before calculating
+        the cart's monetary totals.
+        """
+        product_id = int(product[0])
+
+        try:
+            summary = product_bom_service.get_product_price_summary(
+                product_id
+            )
+
+            # Manual selling-price mode is not affected by BOM quantities.
+            if not summary or summary["sell_price_mode"] != "bom":
+                return product
+
+            lines = product_bom_service.get_for_product(product_id)
+
+            if not lines:
+                raise ValueError(
+                    f"المنتج {product[1]} لا يحتوي على مكونات BOM."
+                )
+
+            material_cost = Decimal(0)
+            material_profit = Decimal(0)
+
+            for line in lines:
+                line_id = int(line["id"])
+
+                quantity = dynamic_quantities.get(
+                    line_id,
+                    Decimal(str(line["quantity"])),
+                )
+
+                cost_minor = money_to_minor(
+                    str(line["unit_cost"])
+                )
+
+                profit_minor = money_to_minor(
+                    str(line["unit_profit"])
+                )
+
+                material_cost += quantity * Decimal(cost_minor)
+                material_profit += quantity * Decimal(profit_minor)
+
+            # Match the database view's separate rounding of cost and profit.
+            calculated_cost = int(
+                material_cost.quantize(
+                    Decimal("1"),
+                    rounding=ROUND_HALF_UP,
+                )
+            )
+
+            calculated_profit = int(
+                material_profit.quantize(
+                    Decimal("1"),
+                    rounding=ROUND_HALF_UP,
+                )
+            )
+
+            additional_cost = money_to_minor(
+                str(summary.get("additional_cost") or "0")
+            )
+
+            additional_profit = money_to_minor(
+                str(summary.get("additional_profit") or "0")
+            )
+
+            effective_price = (
+                calculated_cost
+                + calculated_profit
+                + additional_cost
+                + additional_profit
+            )
+
+            # Product tuple index 4 is the unit selling price in minor units.
+            updated_product = list(product)
+            updated_product[4] = effective_price
+
+            return tuple(updated_product)
+
+        except Exception as exc:
+            raise ValueError(
+                f"تعذر حساب السعر الديناميكي للمنتج {product[1]}: {exc}"
+            ) from exc
+
+    def merge_dynamic_quantities(
+        old_values: dict[int, Decimal],
+        new_values: dict[int, Decimal],
+        old_quantity: Decimal,
+        added_quantity: Decimal,
+    ) -> dict[int, Decimal]:
+        """
+        Merge two additions of the same product using a weighted average.
+
+        This preserves total raw-material consumption when the cart keeps
+        only one line per finished product.
+        """
+        total_quantity = old_quantity + added_quantity
+
+        if total_quantity <= 0:
+            raise ValueError("إجمالي كمية المنتج غير صحيح.")
+
+        merged = {}
+
+        for line_id in set(old_values) | set(new_values):
+            old_amount = old_values.get(
+                line_id,
+                new_values.get(line_id, Decimal(0)),
+            )
+
+            new_amount = new_values.get(
+                line_id,
+                old_amount,
+            )
+
+            weighted_amount = (
+                old_amount * old_quantity
+                + new_amount * added_quantity
+            ) / total_quantity
+
+            merged[line_id] = weighted_amount.quantize(
+                Decimal("0.000001"),
+                rounding=ROUND_HALF_UP,
+            )
+
+        return merged
+
+    def add_product_to_cart(
+    product: tuple,
+    raw_qty: Any = "1",
+    dynamic_quantities: dict[int, Decimal] | None = None,
+    ):
         try:
             quantity = _quantity(raw_qty)
             product_id = int(product[0])
-            existing = cart[product_id]["quantity"] if product_id in cart else Decimal(0)
-            check_stock(product, existing + quantity)
-        except ValueError as exc:
-            _message("error", "تعذر الإضافة", str(exc), top)
+
+            existing = cart.get(product_id)
+
+            old_quantity = (
+                existing["quantity"]
+                if existing
+                else Decimal(0)
+            )
+
+            check_stock(
+                product,
+                old_quantity + quantity,
+            )
+
+            new_dynamic = dict(dynamic_quantities or {})
+
+            if existing:
+                old_dynamic = existing.get(
+                    "dynamic_bom_quantities",
+                    {},
+                )
+
+                effective_dynamic = merge_dynamic_quantities(
+                    old_dynamic,
+                    new_dynamic,
+                    old_quantity,
+                    quantity,
+                )
+
+                total_quantity = old_quantity + quantity
+
+            else:
+                effective_dynamic = new_dynamic
+                total_quantity = quantity
+
+            # Recalculate the BOM price using the effective quantities.
+            effective_product = calculate_dynamic_product_price(
+                product,
+                effective_dynamic,
+            )
+
+            cart[product_id] = {
+                "product": effective_product,
+                "quantity": total_quantity,
+                "dynamic_bom_quantities": effective_dynamic,
+            }
+
+        except Exception as exc:
+            _message(
+                "error",
+                "تعذر الإضافة",
+                str(exc),
+                top,
+            )
             return
-        if product_id in cart:
-            cart[product_id]["quantity"] += quantity
-            cart[product_id]["product"] = product
-        else:
-            cart[product_id] = {"product": product, "quantity": quantity}
+
         repaint_cart()
         search_entry.clear()
         search_entry.setFocus()
@@ -1019,44 +1514,94 @@ def build_sell_ui(parent: QWidget, username: str):
         if not cart:
             _message("warning", "السلة فارغة", "أضف صنفًا واحدًا على الأقل.", top)
             return
+
         shift_row = current_shift["row"]
+
         if not shift_row:
-            _message("warning", "لا توجد وردية مفتوحة", "ابدأ وردية الكاشير قبل إتمام البيع.", top)
+            _message(
+                "warning",
+                "لا توجد وردية مفتوحة",
+                "ابدأ وردية الكاشير قبل إتمام البيع.",
+                top,
+            )
             return
+
         try:
+            # ---------------- validate checkout data ----------------
             selected_customer, new_name, new_phone = customer_id_from_form()
+
+            warehouse_id = current_warehouse_id()
+            shift_id = int(shift_row[0])
+
             total_minor = current_total_minor()
             paid_minor = money_to_minor(paid_entry.text() or "0")
+
             if paid_minor > total_minor:
                 raise ValueError("المبلغ المدفوع أكبر من إجمالي الفاتورة")
+
             if selected_customer is None and not new_name and paid_minor != total_minor:
                 raise ValueError("يجب دفع فاتورة العميل النقدي بالكامل")
+
             method_id = payment_menu.currentData()
+
             if method_id is None:
                 raise ValueError("اختر طريقة دفع")
 
+            method_id = int(method_id)
+
+            # ---------------- prepare sale items ----------------
+            sale_items = [
+                {
+                    "product_id": int(product_id),
+                    "quantity": str(entry["quantity"]),
+
+                    "dynamic_bom_quantities": {
+                        int(line_id): decimal_text(quantity)
+                        for line_id, quantity in entry.get(
+                            "dynamic_bom_quantities",
+                            {},
+                        ).items()
+                    },
+                }
+                for product_id, entry in cart.items()
+            ]
+
+            # ---------------- create sale ----------------
             sale = create_cashier_sale(
-                items=[{"product_id": product_id, "quantity": str(entry["quantity"])} for product_id, entry in cart.items()],
+                items=sale_items,
                 cashier_id=cashier_id,
-                warehouse_id=current_warehouse_id(),
-                payment_method_id=int(method_id),
+                warehouse_id=warehouse_id,
+                payment_method_id=method_id,
                 amount_paid_minor=paid_minor,
                 customer_id=selected_customer,
                 new_customer_name=new_name,
                 new_customer_phone=new_phone,
+                shift_id=shift_id,
+                note="بيع من نقطة الكاشير",
+            )
+
+        except Exception as exc:
+            _message(
+                "error",
+                "تعذر إتمام البيع",
+                f"{type(exc).__name__}: {exc}",
+                top,
+            )
+            return
+
+        # ---------------- export after successful transaction ----------------
+        export_path = None
+        export_error = None
+
+        try:
+            export_path = export_cashier_sale_to_excel(
+                int(sale["sale_id"]),
                 shift_id=int(shift_row[0]),
             )
         except Exception as exc:
-            _message("error", "تعذر إتمام البيع", str(exc), top)
-            return
-
-        export_path = None
-        export_error = None
-        try:
-            export_path = export_cashier_sale_to_excel(int(sale["sale_id"]), shift_id=int(shift_row[0]))
-        except Exception as exc:
             export_error = f"{type(exc).__name__}: {exc}"
 
+        # ---------------- display result ----------------
         message = (
             f"تم حفظ الفاتورة {sale['number']} بنجاح\n"
             f"رقم العملية للاستخدام عند المرتجع: {sale['number']}\n"
@@ -1064,20 +1609,35 @@ def build_sell_ui(parent: QWidget, username: str):
             f"المدفوع: {minor_to_money(sale['amount_paid'])}\n"
             f"المتبقي: {minor_to_money(sale['remaining'])}"
         )
+
         if export_path:
-            message += f"\n\nتم تحديث سجل المبيعات في ملف Excel الموحد:\n{export_path}"
+            message += (
+                f"\n\nتم تحديث سجل المبيعات في ملف Excel الموحد:\n"
+                f"{export_path}"
+            )
         elif export_error:
-            message += f"\n\nتعذر إنشاء تقرير Excel، لكن الفاتورة محفوظة بالفعل:\n{export_error}"
+            message += (
+                "\n\nتعذر إنشاء تقرير Excel، لكن الفاتورة محفوظة بالفعل:\n"
+                f"{export_error}"
+            )
+
         _message("info", "تم البيع", message, top)
+
+        # ---------------- reset checkout ----------------
         cart.clear()
+
         paid_entry.setText(minor_to_money(0))
+
         new_customer_check.setChecked(False)
         new_customer_name.clear()
         new_customer_phone.clear()
+
         customer_menu.setCurrentIndex(0)
+
         refresh_customer_mode()
         refresh_customers()
         repaint_cart()
+
         build_quick_access(force=True)
         search_entry.setFocus()
 

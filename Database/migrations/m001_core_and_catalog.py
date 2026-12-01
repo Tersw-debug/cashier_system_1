@@ -265,6 +265,10 @@ def apply(c):
 
             quantity DECIMAL(18,6) NOT NULL,
 
+            -- Whether the POS must ask the cashier for this raw material's
+            -- actual quantity when selling the finished product.
+            dynamic_entry TINYINT(1) NOT NULL DEFAULT 0,
+
             created_at {TS},
             updated_at {TS_UPDATED},
 
@@ -277,6 +281,9 @@ def apply(c):
 
             CONSTRAINT chk_product_bom_quantity
                 CHECK (quantity > 0),
+
+            CONSTRAINT chk_product_bom_dynamic_entry
+                CHECK (dynamic_entry IN (0, 1)),
 
             FOREIGN KEY (product_id)
                 REFERENCES products(id) ON DELETE CASCADE,

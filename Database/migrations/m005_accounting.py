@@ -86,6 +86,16 @@ def apply(c):
             FOREIGN KEY (parent_id) REFERENCES accounts(id) ON DELETE SET NULL
         ) {_TABLE_OPTS}""",
 
+
+        """
+        ALTER TABLE payment_methods
+            ADD COLUMN account_id INT NULL AFTER kind,
+            ADD INDEX idx_payment_methods_account (account_id),
+            ADD CONSTRAINT fk_payment_methods_account
+                FOREIGN KEY (account_id)
+                REFERENCES accounts(id)
+                ON DELETE SET NULL
+        """,
         # source_type examples: SALE, PURCHASE_INVOICE, PAYMENT, EXPENSE.
         f"""CREATE TABLE journal_entries (
             id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
@@ -247,10 +257,6 @@ def apply(c):
         ) {_TABLE_OPTS}""",
         "CREATE INDEX idx_expenses_date ON expenses(expense_date)",
 
-        # Payment methods post to their GL account (cash drawer or bank).
-        "ALTER TABLE payment_methods ADD COLUMN account_id INT NULL, "
-        "ADD CONSTRAINT fk_payment_methods_account "
-        "FOREIGN KEY (account_id) REFERENCES accounts(id)",
     ]
 
     for index, sql in enumerate(statements, start=1):

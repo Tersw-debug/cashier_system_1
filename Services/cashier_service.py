@@ -51,20 +51,33 @@ def get_currency_decimals() -> int:
     row = db.fetch_one(
         "SELECT value FROM settings WHERE `key` = 'currency_decimals' LIMIT 1"
     )
+
     try:
         decimals = int(row[0]) if row and row[0] is not None else 2
     except (TypeError, ValueError):
         decimals = 2
-    return max(0, min(4, decimals))
+
+    if not 0 <= decimals <= 6:
+        raise ValueError(
+            "إعداد currency_decimals يجب أن يكون بين 0 و6"
+        )
+
+    return decimals
 
 
 def _decimals_or_default(decimals: int | None) -> int:
     if decimals is None:
         return get_currency_decimals()
+
     try:
-        return max(0, min(4, int(decimals)))
+        result = int(decimals)
     except (TypeError, ValueError, OverflowError):
         raise ValueError("عدد المنازل العشرية غير صحيح") from None
+
+    if not 0 <= result <= 6:
+        raise ValueError("عدد المنازل العشرية يجب أن يكون بين 0 و6")
+
+    return result
 
 
 def money_to_minor(value: str | int | float | Decimal, decimals: int | None = None) -> int:
@@ -460,11 +473,11 @@ def get_cashier_products(
     query: str = "",
     warehouse_id: int | None = None,
 ) -> list[tuple]:
-    """Search active products and include their complete section hierarchy.
+    """Search active products and return their effective prices.
 
-    Existing column positions remain unchanged:
-    0=id, 1=name, 2=sku, 3=barcode, 4=sell_price,
-    5=stock, 6=min_quantity, 7=track_stock, 8=cost_price,
+    Tuple positions remain unchanged:
+    0=id, 1=name, 2=sku, 3=barcode, 4=effective sell price,
+    5=stock, 6=min_quantity, 7=track_stock, 8=effective cost price,
     9=tax_rate_bp, 10=direct_section_name, 11=color,
     12=complete_section_path.
     """
@@ -515,6 +528,7 @@ def get_cashier_products(
             p.id,
             p.name,
             COALESCE(p.sku, ''),
+
             COALESCE((
                 SELECT pb.barcode
                 FROM product_barcodes AS pb
@@ -522,25 +536,40 @@ def get_cashier_products(
                 ORDER BY pb.is_primary DESC, pb.id
                 LIMIT 1
             ), ''),
-            p.sell_price,
+
+            -- Effective selling price: manual or calculated from BOM.
+            COALESCE(pps.effective_sell_price, p.sell_price),
+
             {stock_expr},
+
             p.min_quantity,
             p.track_stock,
-            p.cost_price,
+
+            -- Effective inventory cost: manual or calculated from BOM.
+            COALESCE(pps.effective_cost_price, p.cost_price),
+
             COALESCE((
                 SELECT tr.rate_bp
                 FROM tax_rates AS tr
                 WHERE tr.id = p.tax_rate_id
                   AND tr.is_active = 1
             ), 0),
+
             COALESCE(s.name, ''),
             COALESCE(p.color, ''),
             COALESCE(sp.full_path, s.name, '')
+
         FROM products AS p
+
+        LEFT JOIN product_price_summary AS pps
+            ON pps.product_id = p.id
+
         LEFT JOIN sections AS s
-          ON s.id = p.section_id
+            ON s.id = p.section_id
+
         LEFT JOIN section_paths AS sp
-          ON sp.id = p.section_id
+            ON sp.id = p.section_id
+
         WHERE p.is_active = 1
     """
 
@@ -570,6 +599,7 @@ def get_cashier_products(
                 p.name
             LIMIT 100
         """
+
         params.extend([
             f"%{query}%",
             query,

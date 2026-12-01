@@ -30,9 +30,14 @@ from PySide6.QtWidgets import (
 )
 
 from UI.common import is_dark
-from Services.admin_service import get_field_choices
-from Services.admin_service import RawMaterialService
-from Services.admin_service import ProductBOMService
+from Services.admin_service import (
+    get_field_choices,
+    get_currency_decimals,
+    money_to_minor,
+    minor_to_money,
+    RawMaterialService,
+    ProductBOMService,
+)
 
 
 raw_material_service = RawMaterialService()
@@ -190,88 +195,245 @@ def _material_choices() -> list[tuple[Any, str]]:
         for row in raw_material_service.get_all(active_only=True)
     ]
 
+def _money_placeholder() -> str:
+    """Return a zero amount in the configured major-unit currency format."""
+    decimals = get_currency_decimals()
+    return f"0.{'0' * decimals}" if decimals else "0"
 
-def _raw_material_form(parent: QWidget, record: dict[str, Any] | None = None) -> dict[str, Any] | None:
+
+def _normalize_money_input(value: str, field_name: str) -> str:
+    """
+    Validate a major-unit amount and normalize it to the configured
+    currency precision.
+
+    The returned value is still in major units because RawMaterialService
+    performs the actual major-to-minor conversion before database storage.
+    """
+    try:
+        decimals = get_currency_decimals()
+        amount_minor = money_to_minor(value, decimals)
+
+        if amount_minor < 0:
+            raise ValueError("المبلغ لا يمكن أن يكون سالبًا.")
+
+        return minor_to_money(amount_minor, decimals)
+
+    except ValueError as exc:
+        raise ValueError(
+            f"قيمة غير صحيحة في {field_name}: {exc}"
+        ) from exc
+
+def _raw_material_form(
+    parent: QWidget,
+    record: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+
     editing = record is not None
     palette = _colors()
+
     win = QDialog(parent)
-    win.setWindowTitle("تعديل مادة خام" if editing else "إضافة مادة خام")
-    win.resize(560, 520)
-    win.setMinimumSize(480, 420)
+    win.setWindowTitle(
+        "تعديل مادة خام" if editing else "إضافة مادة خام"
+    )
+    win.resize(580, 560)
+    win.setMinimumSize(480, 460)
     win.setLayoutDirection(Qt.RightToLeft)
     win.setModal(True)
-    win.setStyleSheet(f"QDialog {{ background: {palette['bg']}; color: {palette['text']}; }}")
+    win.setStyleSheet(
+        f"QDialog {{ background: {palette['bg']}; color: {palette['text']}; }}"
+    )
 
     layout = QVBoxLayout(win)
     layout.addWidget(_label(win.windowTitle(), win, bold=True))
+
     form_body = QWidget(win)
-    form_body.setStyleSheet(f"background: {palette['card']}; border-radius: 9px;")
+    form_body.setStyleSheet(
+        f"background: {palette['card']}; border-radius: 9px;"
+    )
+
     form = QFormLayout(form_body)
     form.setContentsMargins(14, 14, 14, 14)
-    form.setVerticalSpacing(10)
+    form.setVerticalSpacing(12)
 
-    sku = _line_edit(form_body, str((record or {}).get("sku") or ""), "اختياري")
-    name = _line_edit(form_body, str((record or {}).get("name") or ""))
+    record = record or {}
+
+    sku = _line_edit(
+        form_body,
+        str(record.get("sku") or ""),
+        "اختياري",
+    )
+
+    name = _line_edit(
+        form_body,
+        str(record.get("name") or ""),
+    )
+
     description = QPlainTextEdit(form_body)
-    description.setPlainText(str((record or {}).get("description") or ""))
+    description.setPlainText(
+        str(record.get("description") or "")
+    )
     description.setFixedHeight(82)
     description.setStyleSheet(
-        f"QPlainTextEdit {{ background: {palette['input']}; color: {palette['text']}; "
-        f"border: 1px solid {palette['border']}; border-radius: 6px; padding: 5px; }}"
+        f"QPlainTextEdit {{ background: {palette['input']}; "
+        f"color: {palette['text']}; border: 1px solid {palette['border']}; "
+        "border-radius: 6px; padding: 5px; }"
     )
 
     units = _unit_choices()
+
     if not units:
-        _message("error", "لا توجد وحدات قياس", "أضف وحدة قياس أولًا من شاشة وحدات القياس.", parent)
+        _message(
+            "error",
+            "لا توجد وحدات قياس",
+            "أضف وحدة قياس أولًا من شاشة وحدات القياس.",
+            parent,
+        )
         win.deleteLater()
         return None
-    unit = _combo(form_body, units, (record or {}).get("unit_id"))
-    unit_cost = _line_edit(form_body, str((record or {}).get("unit_cost", 0)), "بوحدة العملة الصغرى")
-    active = QCheckBox("مادة خام نشطة", form_body)
-    active.setChecked(bool((record or {}).get("is_active", 1)))
-    active.setLayoutDirection(Qt.RightToLeft)
-    active.setStyleSheet(f"color: {palette['text']};")
 
-    form.addRow(_label("كود المادة (SKU)", form_body), sku)
-    form.addRow(_label("اسم المادة الخام *", form_body), name)
-    form.addRow(_label("الوصف", form_body), description)
-    form.addRow(_label("وحدة القياس *", form_body), unit)
-    form.addRow(_label("تكلفة الوحدة (أصغر وحدة نقدية) *", form_body), unit_cost)
+    unit = _combo(
+        form_body,
+        units,
+        record.get("unit_id"),
+    )
+
+    placeholder = _money_placeholder()
+
+    # Values returned by RawMaterialService are already major-unit strings.
+    unit_cost = _line_edit(
+        form_body,
+        str(record.get("unit_cost", placeholder)),
+        placeholder,
+    )
+
+    unit_profit = _line_edit(
+        form_body,
+        str(record.get("unit_profit", placeholder)),
+        placeholder,
+    )
+
+    active = QCheckBox("مادة خام نشطة", form_body)
+    active.setChecked(bool(record.get("is_active", 1)))
+    active.setLayoutDirection(Qt.RightToLeft)
+    active.setStyleSheet(
+        f"color: {palette['text']};"
+    )
+
+    form.addRow(
+        _label("كود المادة (SKU)", form_body),
+        sku,
+    )
+
+    form.addRow(
+        _label("اسم المادة الخام *", form_body),
+        name,
+    )
+
+    form.addRow(
+        _label("الوصف", form_body),
+        description,
+    )
+
+    form.addRow(
+        _label("وحدة القياس *", form_body),
+        unit,
+    )
+
+    form.addRow(
+        _label("تكلفة الوحدة بالعملة", form_body),
+        unit_cost,
+    )
+
+    form.addRow(
+        _label("ربح الوحدة بالعملة", form_body),
+        unit_profit,
+    )
+
     form.addRow("", active)
+
     layout.addWidget(form_body, 1)
+
+    note = _label(
+        "أدخل التكلفة والربح بالوحدة الرئيسية للعملة، "
+        "مثل 125.50. الربح يمثل مبلغًا ثابتًا لكل وحدة من المادة الخام.",
+        win,
+        color=palette["subtext"],
+    )
+    note.setWordWrap(True)
+    layout.addWidget(note)
 
     footer = QHBoxLayout()
     footer.addStretch(1)
+
     result: dict[str, Any] = {}
 
     def save() -> None:
         material_name = name.text().strip()
+
         if not material_name:
-            _message("warning", "بيانات مطلوبة", "أدخل اسم المادة الخام.", win)
+            _message(
+                "warning",
+                "بيانات مطلوبة",
+                "أدخل اسم المادة الخام.",
+                win,
+            )
             return
+
         if unit.currentData() is None:
-            _message("warning", "بيانات مطلوبة", "اختر وحدة القياس.", win)
+            _message(
+                "warning",
+                "بيانات مطلوبة",
+                "اختر وحدة القياس.",
+                win,
+            )
             return
+
         try:
-            cost = int(unit_cost.text().strip())
-            if cost < 0:
-                raise ValueError
-        except ValueError:
-            _message("warning", "قيمة غير صحيحة", "تكلفة الوحدة يجب أن تكون عددًا صحيحًا غير سالب.", win)
+            cost_major = _normalize_money_input(
+                unit_cost.text().strip(),
+                "تكلفة الوحدة",
+            )
+
+            profit_major = _normalize_money_input(
+                unit_profit.text().strip(),
+                "ربح الوحدة",
+            )
+
+        except ValueError as exc:
+            _message(
+                "warning",
+                "قيمة نقدية غير صحيحة",
+                str(exc),
+                win,
+            )
             return
+
         result.update({
             "sku": sku.text().strip() or None,
             "name": material_name,
             "description": description.toPlainText().strip() or None,
             "unit_id": int(unit.currentData()),
-            "unit_cost": cost,
+
+            # These are major-unit strings.
+            # RawMaterialService converts them to minor units.
+            "unit_cost": cost_major,
+            "unit_profit": profit_major,
+
             "is_active": active.isChecked(),
         })
+
         win.accept()
 
-    footer.addWidget(_button(win, "حفظ", save, kind="success", width=100))
-    footer.addWidget(_button(win, "إلغاء", win.reject, kind="muted", width=100))
+    footer.addWidget(
+        _button(win, "حفظ", save, kind="success", width=100)
+    )
+
+    footer.addWidget(
+        _button(win, "إلغاء", win.reject, kind="muted", width=100)
+    )
+
     layout.addLayout(footer)
+
     return result if win.exec() == QDialog.Accepted else None
 
 
@@ -298,8 +460,18 @@ def open_raw_materials_window(parent: QWidget | None = None, on_change: Callable
     toolbar.addWidget(count)
     layout.addWidget(toolbar_widget)
 
-    table = QTableWidget(0, 7, win)
-    table.setHorizontalHeaderLabels(["ID", "الكود", "اسم المادة الخام", "الوحدة", "تكلفة الوحدة", "الحالة", "آخر تحديث"])
+    table = QTableWidget(0, 8, win)
+
+    table.setHorizontalHeaderLabels([
+        "ID",
+        "الكود",
+        "اسم المادة الخام",
+        "الوحدة",
+        "تكلفة الوحدة",
+        "ربح الوحدة",
+        "الحالة",
+        "آخر تحديث",
+    ])
     _style_table(table)
     layout.addWidget(table, 1)
 
@@ -338,9 +510,15 @@ def open_raw_materials_window(parent: QWidget | None = None, on_change: Callable
             row_index = table.rowCount()
             table.insertRow(row_index)
             values = [
-                record.get("id"), record.get("sku") or "", record.get("name") or "",
+                record.get("id"),
+                record.get("sku") or "",
+                record.get("name") or "",
                 record.get("unit_symbol") or record.get("unit_name") or "",
-                record.get("unit_cost", 0),
+
+                # Already converted to major-unit display strings by RawMaterialService.
+                record.get("unit_cost", "0"),
+                record.get("unit_profit", "0"),
+
                 "نشطة" if record.get("is_active") else "معطلة",
                 record.get("updated_at") or "",
             ]
@@ -418,76 +596,215 @@ def open_raw_materials_window(parent: QWidget | None = None, on_change: Callable
     return win
 
 
-def _bom_line_form(parent: QWidget, record: dict[str, Any] | None = None) -> dict[str, Any] | None:
+def _bom_line_form(
+    parent: QWidget,
+    record: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+
     editing = record is not None
     palette = _colors()
+    record = record or {}
+
     win = QDialog(parent)
-    win.setWindowTitle("تعديل مكون في التركيبة" if editing else "إضافة مكون للتركيبة")
-    win.resize(570, 390)
-    win.setMinimumSize(480, 330)
+
+    win.setWindowTitle(
+        "تعديل مكون في التركيبة" if editing
+        else "إضافة مكون للتركيبة"
+    )
+
+    win.resize(590, 440)
+    win.setMinimumSize(490, 390)
     win.setLayoutDirection(Qt.RightToLeft)
     win.setModal(True)
-    win.setStyleSheet(f"QDialog {{ background: {palette['bg']}; color: {palette['text']}; }}")
+    win.setStyleSheet(
+        f"QDialog {{ background: {palette['bg']}; color: {palette['text']}; }}"
+    )
 
     products = _product_choices()
     materials = _material_choices()
+
     if not products:
-        _message("error", "لا توجد منتجات نهائية", "أضف منتجًا نهائيًا أولًا من شاشة المنتجات.", parent)
+        _message(
+            "error",
+            "لا توجد منتجات نهائية",
+            "أضف منتجًا نهائيًا أولًا من شاشة المنتجات.",
+            parent,
+        )
         win.deleteLater()
         return None
+
     if not materials:
-        _message("error", "لا توجد مواد خام نشطة", "أضف مادة خام نشطة أولًا من شاشة المواد الخام.", parent)
+        _message(
+            "error",
+            "لا توجد مواد خام نشطة",
+            "أضف مادة خام نشطة أولًا من شاشة المواد الخام.",
+            parent,
+        )
         win.deleteLater()
         return None
 
     layout = QVBoxLayout(win)
-    layout.addWidget(_label(win.windowTitle(), win, bold=True))
+
+    layout.addWidget(
+        _label(win.windowTitle(), win, bold=True)
+    )
+
     body = QWidget(win)
-    body.setStyleSheet(f"background: {palette['card']}; border-radius: 9px;")
+    body.setStyleSheet(
+        f"background: {palette['card']}; border-radius: 9px;"
+    )
+
     form = QFormLayout(body)
     form.setContentsMargins(14, 14, 14, 14)
-    form.setVerticalSpacing(12)
+    form.setVerticalSpacing(14)
 
-    product = _combo(body, products, (record or {}).get("product_id"), "اختر المنتج النهائي...")
-    material = _combo(body, materials, (record or {}).get("raw_material_id"), "اختر المادة الخام...")
-    quantity = _line_edit(body, str((record or {}).get("quantity", "1")), "مثال: 50 أو 0.25")
+    product = _combo(
+        body,
+        products,
+        record.get("product_id"),
+        "اختر المنتج النهائي...",
+    )
 
-    form.addRow(_label("المنتج النهائي *", body), product)
-    form.addRow(_label("المادة الخام *", body), material)
-    form.addRow(_label("الكمية المطلوبة لكل وحدة منتج *", body), quantity)
+    material = _combo(
+        body,
+        materials,
+        record.get("raw_material_id"),
+        "اختر المادة الخام...",
+    )
+
+    quantity = _line_edit(
+        body,
+        str(record.get("quantity", "1")),
+        "مثال: 50 أو 0.25",
+    )
+
+    dynamic_entry = QCheckBox(
+        "طلب إدخال الكمية عند البيع",
+        body,
+    )
+
+    dynamic_entry.setChecked(
+        bool(record.get("dynamic_entry", False))
+    )
+
+    dynamic_entry.setLayoutDirection(Qt.RightToLeft)
+    dynamic_entry.setStyleSheet(
+        f"color: {palette['text']};"
+    )
+
+    dynamic_entry.setToolTip(
+        "عند تفعيل هذا الخيار، سيطلب نظام البيع من الكاشير "
+        "إدخال الكمية الفعلية لهذه المادة عند بيع المنتج."
+    )
+
+    form.addRow(
+        _label("المنتج النهائي *", body),
+        product,
+    )
+
+    form.addRow(
+        _label("المادة الخام *", body),
+        material,
+    )
+
+    form.addRow(
+        _label("الكمية القياسية لكل وحدة منتج *", body),
+        quantity,
+    )
+
+    form.addRow(
+        "",
+        dynamic_entry,
+    )
+
     layout.addWidget(body, 1)
 
-    note = _label("الكمية بنفس وحدة قياس المادة الخام، والتكلفة تُحسب من تكلفة المادة الحالية.", win, color=palette["subtext"])
+    layout.addWidget(
+        _label(
+            "التكلفة والربح المعروضان للمكون محسوبان على أساس الكمية القياسية. "
+            "عند تفعيل الإدخال الديناميكي، يعاد حسابهما باستخدام الكمية "
+            "التي يدخلها الكاشير أثناء البيع.",
+            win,
+            color=palette["subtext"],
+        )
+    )
+
+    note = _label(
+        "الكمية القياسية تستخدم تلقائيًا عند إيقاف الإدخال الديناميكي. "
+        "عند تفعيله، تصبح الكمية قيمة افتراضية مرجعية ويطلب النظام "
+        "من الكاشير إدخال الكمية الفعلية عند البيع. "
+        "الكمية تكون بوحدة قياس المادة الخام.",
+        win,
+        color=palette["subtext"],
+    )
+    note.setWordWrap(True)
+
     layout.addWidget(note)
 
     footer = QHBoxLayout()
     footer.addStretch(1)
+
     result: dict[str, Any] = {}
 
     def save() -> None:
         if product.currentData() is None:
-            _message("warning", "بيانات مطلوبة", "اختر المنتج النهائي.", win)
+            _message(
+                "warning",
+                "بيانات مطلوبة",
+                "اختر المنتج النهائي.",
+                win,
+            )
             return
+
         if material.currentData() is None:
-            _message("warning", "بيانات مطلوبة", "اختر المادة الخام.", win)
+            _message(
+                "warning",
+                "بيانات مطلوبة",
+                "اختر المادة الخام.",
+                win,
+            )
             return
+
         try:
             qty = Decimal(quantity.text().strip())
-            if not qty.is_finite() or qty <= 0 or qty.as_tuple().exponent < -6:
+
+            if (
+                not qty.is_finite()
+                or qty <= 0
+                or qty.as_tuple().exponent < -6
+            ):
                 raise InvalidOperation
+
         except (InvalidOperation, ValueError):
-            _message("warning", "كمية غير صحيحة", "أدخل كمية أكبر من صفر وبحد أقصى 6 منازل عشرية.", win)
+            _message(
+                "warning",
+                "كمية غير صحيحة",
+                "أدخل كمية أكبر من صفر وبحد أقصى 6 منازل عشرية.",
+                win,
+            )
             return
+
         result.update({
             "product_id": int(product.currentData()),
             "raw_material_id": int(material.currentData()),
             "quantity": str(qty),
+
+            # ProductBOMService converts this to 0 or 1.
+            "dynamic_entry": dynamic_entry.isChecked(),
         })
+
         win.accept()
 
-    footer.addWidget(_button(win, "حفظ", save, kind="success", width=100))
-    footer.addWidget(_button(win, "إلغاء", win.reject, kind="muted", width=100))
+    footer.addWidget(
+        _button(win, "حفظ", save, kind="success", width=100)
+    )
+
+    footer.addWidget(
+        _button(win, "إلغاء", win.reject, kind="muted", width=100)
+    )
+
     layout.addLayout(footer)
+
     return result if win.exec() == QDialog.Accepted else None
 
 
@@ -517,11 +834,22 @@ def open_product_bom_window(parent: QWidget | None = None, on_change: Callable |
     toolbar.addStretch(1)
     layout.addWidget(toolbar_widget)
 
-    table = QTableWidget(0, 7, win)
+    table = QTableWidget(0, 11, win)
+
     table.setHorizontalHeaderLabels([
-        "معرف السطر", "المنتج النهائي", "المادة الخام", "الكمية لكل منتج",
-        "وحدة المادة", "تكلفة وحدة المادة", "تكلفة هذا المكون",
+        "معرف السطر",
+        "المنتج النهائي",
+        "المادة الخام",
+        "الكمية القياسية",
+        "وحدة المادة",
+        "تكلفة الوحدة",
+        "تكلفة المكون",
+        "ربح الوحدة",
+        "ربح المكون",
+        "التكلفة + الربح",
+        "إدخال ديناميكي",
     ])
+
     _style_table(table)
     layout.addWidget(table, 1)
 
@@ -552,23 +880,61 @@ def open_product_bom_window(parent: QWidget | None = None, on_change: Callable |
     def refresh() -> None:
         try:
             product_id = product_filter.currentData()
-            rows = product_bom_service.get_all(product_id=int(product_id)) if product_id is not None else product_bom_service.get_all()
+
+            rows = (
+                product_bom_service.get_all(product_id=int(product_id))
+                if product_id is not None
+                else product_bom_service.get_all()
+            )
+
         except Exception as exc:
-            _message("error", "تعذر تحميل تركيبات المنتجات", str(exc), win)
+            _message(
+                "error",
+                "تعذر تحميل تركيبات المنتجات",
+                str(exc),
+                win,
+            )
             return
+
         table.setRowCount(0)
+
         for record in rows:
             row_index = table.rowCount()
             table.insertRow(row_index)
+
             values = [
-                record.get("id"), record.get("product_name"), record.get("raw_material_name"),
-                record.get("quantity"), record.get("unit_symbol") or record.get("unit_name"),
-                record.get("unit_cost"), record.get("line_material_cost"),
+                record.get("id"),
+                record.get("product_name"),
+                record.get("raw_material_name"),
+
+                record.get("quantity"),
+                record.get("unit_symbol") or record.get("unit_name"),
+
+                # These monetary values are already converted by ProductBOMService.
+                record.get("unit_cost"),
+                record.get("line_material_cost"),
+
+                record.get("unit_profit"),
+                record.get("line_profit"),
+                record.get("line_bom_amount"),
+
+                "مطلوب عند البيع"
+                if record.get("dynamic_entry")
+                else "ثابت",
             ]
+
             for column, value in enumerate(values):
-                item = QTableWidgetItem("" if value is None else str(value))
+                item = QTableWidgetItem(
+                    "" if value is None else str(value)
+                )
+
                 item.setTextAlignment(Qt.AlignCenter)
+
+                if column == 10 and record.get("dynamic_entry"):
+                    item.setForeground(Qt.darkGreen if not is_dark() else Qt.green)
+
                 table.setItem(row_index, column, item)
+
         count.setText(f"عدد المكونات: {len(rows)}")
 
     def add_line() -> None:
