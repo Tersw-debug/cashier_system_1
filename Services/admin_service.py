@@ -1676,20 +1676,21 @@ class RawMaterialService:
 
     _SELECT = """
         SELECT
-            rm.id,
-            rm.sku,
-            rm.name,
-            rm.description,
-            rm.unit_id,
+            rm.id AS id,
+            rm.sku AS sku,
+            rm.name AS name,
+            rm.description AS description,
+            rm.unit_id AS unit_id,
             u.name AS unit_name,
             u.symbol AS unit_symbol,
-            rm.unit_cost,
-            rm.unit_profit,
-            rm.is_active,
-            rm.created_at,
-            rm.updated_at
-        FROM raw_materials rm
-        INNER JOIN units u ON u.id = rm.unit_id
+            rm.unit_cost AS unit_cost,
+            rm.unit_profit AS unit_profit,
+            rm.is_active AS is_active,
+            rm.created_at AS created_at,
+            rm.updated_at AS updated_at
+        FROM raw_materials AS rm
+        INNER JOIN units AS u
+            ON u.id = rm.unit_id
     """
 
     _COLUMNS = (
@@ -1975,44 +1976,50 @@ class ProductBOMService:
     }
     _SELECT = """
         SELECT
-            pb.id,
-            pb.product_id,
+            pb.id AS id,
+            pb.product_id AS product_id,
             p.name AS product_name,
 
-            pb.raw_material_id,
+            pb.raw_material_id AS raw_material_id,
             rm.name AS raw_material_name,
 
-            pb.quantity,
-            pb.dynamic_entry,
+            pb.quantity AS quantity,
+            pb.dynamic_entry AS dynamic_entry,
 
-            rm.unit_id,
+            rm.unit_id AS unit_id,
             u.name AS unit_name,
             u.symbol AS unit_symbol,
 
-            rm.unit_cost,
-            rm.unit_profit,
-
-            ROUND(pb.quantity * rm.unit_cost, 0) AS line_material_cost,
-
-            ROUND(pb.quantity * rm.unit_profit, 0) AS line_profit,
+            rm.unit_cost AS unit_cost,
+            rm.unit_profit AS unit_profit,
 
             ROUND(
-                pb.quantity * (rm.unit_cost + rm.unit_profit),
+                pb.quantity * rm.unit_cost,
                 0
+            ) AS line_material_cost,
+
+            ROUND(
+                pb.quantity * rm.unit_profit,
+                0
+            ) AS line_profit,
+
+            (
+                ROUND(pb.quantity * rm.unit_cost, 0)
+                + ROUND(pb.quantity * rm.unit_profit, 0)
             ) AS line_bom_amount,
 
-            pb.created_at,
-            pb.updated_at
+            pb.created_at AS created_at,
+            pb.updated_at AS updated_at
 
-        FROM product_bom pb
+        FROM product_bom AS pb
 
-        INNER JOIN products p
+        INNER JOIN products AS p
             ON p.id = pb.product_id
 
-        INNER JOIN raw_materials rm
+        INNER JOIN raw_materials AS rm
             ON rm.id = pb.raw_material_id
 
-        INNER JOIN units u
+        INNER JOIN units AS u
             ON u.id = rm.unit_id
     """
     _COLUMNS = (

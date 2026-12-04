@@ -9,8 +9,6 @@ import traceback
 from pathlib import Path
 from tempfile import gettempdir
 from typing import TextIO
-
-
 # ============================================================
 # Configuration
 # ============================================================
@@ -26,6 +24,7 @@ STARTUP_LOG_FILENAME = "startup.log"
 LOGGER = logging.getLogger("myshop.startup")
 _LOG_PATH: Path | None = None
 _QT_MESSAGE_HANDLER = None
+_EXCEPTION_HOOKS_INSTALLED = False
 
 
 # ============================================================
@@ -37,11 +36,6 @@ def _application_directory() -> Path:
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent
 
-
-def _bundle_directory() -> Path | None:
-    """Return PyInstaller's temporary bundle directory, if available."""
-    bundle_dir = getattr(sys, "_MEIPASS", None)
-    return Path(bundle_dir) if bundle_dir else None
 
 
 def _diagnostic_directory() -> Path:
@@ -106,23 +100,37 @@ def _configure_diagnostics() -> Path | None:
         LOGGER.info("Executable: %s", sys.executable)
         LOGGER.info("Application directory: %s", _application_directory())
         LOGGER.info("Frozen build: %s", bool(getattr(sys, "frozen", False)))
-        LOGGER.info("Arguments: %r", sys.argv)
+        LOGGER.info("Command-line argument count: %d", max(0, len(sys.argv) - 1))
         LOGGER.info("Diagnostic log: %s", _LOG_PATH)
         return _LOG_PATH
-    except Exception:
+    except Exception as exc:
         _LOG_PATH = None
+        try:
+            stream = sys.__stderr__ or sys.stderr
+            if stream is not None:
+                stream.write(
+                    "MyShop could not initialize startup logging: "
+                    f"{type(exc).__name__}: {exc}\n"
+                )
+                stream.flush()
+        except Exception:
+            pass
         return None
 
 
 def _log_stage(message: str) -> None:
-    """Log and flush a startup checkpoint."""
-    if LOGGER.handlers:
-        LOGGER.info("STAGE: %s", message)
-        for handler in LOGGER.handlers:
-            try:
-                handler.flush()
-            except Exception:
-                pass
+    """Log and flush a startup checkpoint without making logging fatal."""
+    try:
+        if LOGGER.handlers:
+            LOGGER.info("STAGE: %s", message)
+            for handler in LOGGER.handlers:
+                try:
+                    handler.flush()
+                except Exception:
+                    pass
+    except Exception:
+        # Diagnostics must never be able to prevent startup or shutdown.
+        pass
 
 
 def _log_exception(stage: str, exc: BaseException) -> None:
@@ -150,19 +158,33 @@ def _log_exception(stage: str, exc: BaseException) -> None:
                 type(exc), exc, exc.__traceback__, file=stream
             )
     except Exception:
-        pass
+        try:
+            stream = sys.__stderr__ or sys.stderr
+            if stream is not None:
+                traceback.print_exception(
+                    type(exc), exc, exc.__traceback__, file=stream
+                )
+                stream.flush()
+        except Exception:
+            pass
 
 
 def _install_exception_hooks() -> None:
-    """Log uncaught main-thread and worker-thread Python exceptions."""
+    """Log uncaught main-thread and worker-thread Python exceptions once."""
+    global _EXCEPTION_HOOKS_INSTALLED
+    if _EXCEPTION_HOOKS_INSTALLED:
+        return
+
     previous_sys_hook = sys.excepthook
 
     def sys_exception_hook(exc_type, exc_value, exc_tb):
-        if LOGGER.handlers:
+        try:
             LOGGER.critical(
                 "Uncaught main-thread exception",
                 exc_info=(exc_type, exc_value, exc_tb),
             )
+        except Exception:
+            pass
         try:
             previous_sys_hook(exc_type, exc_value, exc_tb)
         except Exception:
@@ -174,18 +196,22 @@ def _install_exception_hooks() -> None:
         previous_thread_hook = threading.excepthook
 
         def thread_exception_hook(args):
-            if LOGGER.handlers:
+            try:
                 LOGGER.critical(
                     "Uncaught worker-thread exception in %s",
                     args.thread.name if args.thread else "unknown",
                     exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
                 )
+            except Exception:
+                pass
             try:
                 previous_thread_hook(args)
             except Exception:
                 pass
 
         threading.excepthook = thread_exception_hook
+
+    _EXCEPTION_HOOKS_INSTALLED = True
 
 
 def _write_diagnostic(message: str) -> None:
@@ -263,13 +289,22 @@ def _show_startup_error(
 # Qt diagnostics
 # ============================================================
 def _install_qt_message_handler() -> None:
-    """Route Qt warnings and critical messages into startup.log."""
+    """Route Qt messages into startup.log without throwing through Qt."""
     global _QT_MESSAGE_HANDLER
-    from PySide6.QtCore import qInstallMessageHandler
+    from PySide6.QtCore import QtMsgType, qInstallMessageHandler
+
+    levels = {
+        QtMsgType.QtDebugMsg: logging.DEBUG,
+        QtMsgType.QtInfoMsg: logging.INFO,
+        QtMsgType.QtWarningMsg: logging.WARNING,
+        QtMsgType.QtCriticalMsg: logging.ERROR,
+        QtMsgType.QtFatalMsg: logging.CRITICAL,
+    }
 
     def handler(message_type, context, message):
-        if LOGGER.handlers:
-            LOGGER.warning(
+        try:
+            LOGGER.log(
+                levels.get(message_type, logging.WARNING),
                 "Qt message (%s) %s | %s:%s | category=%s",
                 message_type,
                 message,
@@ -277,6 +312,9 @@ def _install_qt_message_handler() -> None:
                 getattr(context, "line", None),
                 getattr(context, "category", None),
             )
+        except Exception:
+            # A Python exception must never escape a Qt message callback.
+            pass
 
     _QT_MESSAGE_HANDLER = handler  # Keep a strong reference to the callback.
     qInstallMessageHandler(_QT_MESSAGE_HANDLER)
@@ -385,12 +423,13 @@ def run_catalog_seed_once(database) -> None:
         if marker_value == "completed":
             print("Catalog seed has already completed. No changes were made.")
             return
-        if marker_value == "running":
+        if marker_value not in (None, ""):
             raise RuntimeError(
-                "يوجد تسجيل سابق بأن تجهيز الكتالوج بدأ ولم يكتمل. "
-                "لم تتم إعادة التشغيل تلقائيًا لتجنب تخطي منتجات قد تكون "
-                "بلا مخزون افتتاحي. افحص المنتجات وحركات المخزون أولًا، "
-                f"ثم عالج المفتاح {SEED_MARKER_KEY!r} يدويًا إذا لزم الأمر."
+                "توجد حالة سابقة غير مكتملة لتجهيز الكتالوج "
+                f"({marker_value!r}). لم تتم إعادة التشغيل تلقائيًا لتجنب "
+                "تكرار المنتجات أو حركات المخزون الافتتاحية. افحص المنتجات "
+                "وحركات المخزون أولًا، ثم أعد ضبط المفتاح "
+                f"{SEED_MARKER_KEY!r} يدويًا إذا تأكدت من سلامة البيانات."
             )
 
         if admin_svc.get_username_id("admin") is None:
@@ -427,8 +466,11 @@ def run_catalog_seed_once(database) -> None:
                 try:
                     cursor.close()
                 except Exception:
-                    pass
-            connection.close()
+                    LOGGER.exception("Could not close catalog-seed cursor")
+            try:
+                connection.close()
+            except Exception:
+                LOGGER.exception("Could not close catalog-seed database connection")
 
 
 # ============================================================
@@ -516,12 +558,16 @@ def _show_first_admin_credentials(first_password: str, parent=None) -> None:
     password = QLineEdit(first_password, dialog)
     password.setReadOnly(True)
     password.setEchoMode(QLineEdit.EchoMode.Normal)
+    password.setToolTip("احتفظ بكلمة المرور وغيّرها عند أول تسجيل دخول")
 
     from PySide6.QtWidgets import QFormLayout
     form = QFormLayout()
     form.addRow("Username:", username)
     form.addRow("Password:", password)
     layout.addLayout(form)
+
+    # First-run credentials are independent of machine hardware identifiers.
+    # Do not block login/bootstrap on WMIC, BIOS serial parsing, or keyring access.
 
     action_row = QHBoxLayout()
     copy_button = QPushButton("Copy password", dialog)
@@ -549,80 +595,6 @@ def _show_first_admin_credentials(first_password: str, parent=None) -> None:
     copy_button.clicked.connect(copy_password)
     dialog.exec()
 
-
-# ============================================================
-# Asynchronous database/bootstrap worker
-# ============================================================
-from PySide6.QtCore import QObject, QThread, Signal, Slot
-
-
-class _StartupWorker(QObject):
-    """Run database initialization and first-admin bootstrap off the GUI thread."""
-
-    succeeded = Signal(object)  # Generated first-admin password, or None.
-    failed = Signal(object)     # Original exception object.
-    finished = Signal()
-
-    def __init__(self, database):
-        super().__init__()
-        self.database = database
-
-    @Slot()
-    def run(self) -> None:
-        try:
-            _log_stage("background startup: db.initialize() started")
-            self.database.initialize()
-            _log_stage("background startup: db.initialize() completed")
-            from Services.bootstrap import ensure_first_admin
-            _log_stage("ensure_first_admin() started")
-            first_password = ensure_first_admin()
-            _log_stage("ensure_first_admin() completed")
-            self.succeeded.emit(first_password)
-        except Exception as exc:
-            LOGGER.exception("Background startup failed")
-            self.failed.emit(exc)
-        finally:
-            self.finished.emit()
-
-
-class _StartupController(QObject):
-    """Handle bootstrap results on the GUI thread and keep worker objects alive."""
-
-    def __init__(self, root, app, thread: QThread, worker: _StartupWorker):
-        super().__init__(root)
-        self.root = root
-        self.app = app
-        self.thread = thread
-        self.worker = worker
-
-    @Slot(object)
-    def on_succeeded(self, first_password) -> None:
-        try:
-            if first_password:
-                _log_stage("showing first-admin credentials dialog")
-                _show_first_admin_credentials(str(first_password), parent=self.root)
-                _log_stage("first-admin credentials dialog closed")
-
-            _log_stage("installing login page")
-            from UI.router import go_login
-            go_login(self.root)
-            _log_stage("login page installed")
-        except Exception as exc:
-            _log_exception("finalizing GUI startup", exc)
-            _show_startup_error(
-                "MyShop startup error", exc, parent=self.root, seed_mode=False
-            )
-            self.app.exit(1)
-
-    @Slot(object)
-    def on_failed(self, exc) -> None:
-        if not isinstance(exc, BaseException):
-            exc = RuntimeError(str(exc))
-        _log_exception("database/bootstrap initialization", exc)
-        _show_startup_error(
-            "MyShop startup error", exc, parent=self.root, seed_mode=False
-        )
-        self.app.exit(1)
 
 
 # ============================================================
@@ -652,11 +624,87 @@ def _run_seed_mode() -> int:
 # ============================================================
 def _run_gui_mode(args: list[str]) -> int:
     """Initialize Qt, resolve credentials, then bootstrap DB on a worker thread."""
-    stage = "initializing QApplication"
+    stage = "importing PySide6"
     root = None
     thread = None
 
     try:
+        # Import Qt only after main() has configured diagnostics, so a broken
+        # PySide installation still produces a useful startup error/log.
+        from PySide6.QtCore import QObject, QThread, Signal, Slot
+
+        class StartupWorker(QObject):
+            """Run database initialization and first-admin bootstrap off the GUI thread."""
+
+            succeeded = Signal(object)  # Generated first-admin password, or None.
+            failed = Signal(object)     # Original exception object.
+            done = Signal()
+
+            def __init__(self, database):
+                super().__init__()
+                self.database = database
+
+            @Slot()
+            def run(self) -> None:
+                try:
+                    _log_stage("background startup: db.initialize() started")
+                    self.database.initialize()
+                    _log_stage("background startup: db.initialize() completed")
+                    from Services.bootstrap import ensure_first_admin
+
+                    _log_stage("ensure_first_admin() started")
+                    first_password = ensure_first_admin()
+                    _log_stage("ensure_first_admin() completed")
+                    self.succeeded.emit(first_password)
+                except Exception as exc:
+                    _log_exception("background database/bootstrap worker", exc)
+                    self.failed.emit(exc)
+                finally:
+                    self.done.emit()
+
+        class StartupController(QObject):
+            """Handle bootstrap results on the GUI thread."""
+
+            def __init__(self, parent, application):
+                super().__init__(parent)
+                self.root = parent
+                self.app = application
+
+            @Slot(object)
+            def on_succeeded(self, first_password) -> None:
+                try:
+                    if first_password:
+                        _log_stage("showing first-admin credentials dialog")
+                        _show_first_admin_credentials(
+                            str(first_password), parent=self.root
+                        )
+                        _log_stage("first-admin credentials dialog closed")
+
+                    _log_stage("installing login page")
+                    from UI.router import go_login
+
+                    go_login(self.root)
+                    _log_stage("login page installed")
+                except Exception as exc:
+                    _log_exception("finalizing GUI startup", exc)
+                    _show_startup_error(
+                        "MyShop startup error", exc,
+                        parent=self.root, seed_mode=False,
+                    )
+                    self.app.exit(1)
+
+            @Slot(object)
+            def on_failed(self, exc) -> None:
+                if not isinstance(exc, BaseException):
+                    exc = RuntimeError(str(exc))
+                _log_exception("database/bootstrap initialization", exc)
+                _show_startup_error(
+                    "MyShop startup error", exc,
+                    parent=self.root, seed_mode=False,
+                )
+                self.app.exit(1)
+
+        stage = "initializing QApplication"
         _log_stage(stage)
         app = _initialize_qt_application(args)
         _install_qt_message_handler()
@@ -674,7 +722,7 @@ def _run_gui_mode(args: list[str]) -> int:
         _log_stage("Database.Schema imported")
 
         # Credential prompting (when needed) must happen on the Qt GUI thread.
-        # Once the pair is cached, the worker can open its own PyMySQL connections.
+        # Once resolved, the worker can open its own database connections.
         stage = "resolving database credentials"
         _log_stage(stage)
         db._resolve_credentials()
@@ -683,18 +731,20 @@ def _run_gui_mode(args: list[str]) -> int:
         stage = "starting asynchronous database/bootstrap worker"
         _log_stage(stage)
         thread = QThread(app)
-        worker = _StartupWorker(db)
+        thread.setObjectName("MyShopStartupThread")
+        worker = StartupWorker(db)
         worker.moveToThread(thread)
-        controller = _StartupController(root, app, thread, worker)
+        controller = StartupController(root, app)
 
         thread.started.connect(worker.run)
         worker.succeeded.connect(controller.on_succeeded)
         worker.failed.connect(controller.on_failed)
-        worker.finished.connect(thread.quit)
-        thread.finished.connect(worker.deleteLater)
+        worker.done.connect(thread.quit)
+        worker.done.connect(worker.deleteLater)
+        # QThread is parented to QApplication and intentionally remains alive
+        # until shutdown, so the post-event-loop isRunning() check is safe.
 
-        # Strong references prevent Python wrappers from being collected while
-        # the Qt worker is still running.
+        # Keep Python wrappers alive for the complete Qt worker lifecycle.
         root._startup_thread = thread
         root._startup_worker = worker
         root._startup_controller = controller
@@ -707,7 +757,7 @@ def _run_gui_mode(args: list[str]) -> int:
         exit_code = app.exec()
         _log_stage(f"QApplication event loop exited with code {exit_code}")
 
-        if thread is not None and thread.isRunning():
+        if thread.isRunning():
             thread.quit()
             thread.wait()
         return int(exit_code)
@@ -725,11 +775,16 @@ def _run_gui_mode(args: list[str]) -> int:
         return 1
 
 
+
 # ============================================================
 # Main entry point
 # ============================================================
 def main(argv: list[str] | None = None) -> int:
-    """Run normal ERP GUI mode or standalone catalog seed mode."""
+    """Run normal ERP GUI mode or standalone catalog seed mode.
+
+    ``argv`` follows the usual ``sys.argv`` convention and includes the
+    executable name at index 0 when supplied explicitly.
+    """
     _configure_diagnostics()
     _install_exception_hooks()
 
@@ -787,7 +842,3 @@ if __name__ == "__main__":
     raise SystemExit(main())
 
 
-# Windows PyInstaller example:
-""" 
-pyinstaller --noconfirm --clean --onefile --console --name program --distpath output --workpath build --add-data "UI\assets;UI\assets" --collect-all PySide6 --collect-all keyring main.py
- """

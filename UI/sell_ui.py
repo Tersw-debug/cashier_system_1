@@ -625,6 +625,12 @@ def build_sell_ui(parent: QWidget, username: str):
     summary_layout.addWidget(total_label)
     controls_body_layout.addWidget(summary_card)
 
+
+    method_kind_by_id = {
+        int(row[0]): str(row[2] or "").strip().upper()
+        for row in methods
+    }
+
     # ---------------- cashier behavior ----------------
     def is_credit_customer() -> bool:
         return new_customer_check.isChecked() or customer_menu.currentData() is not None
@@ -1536,18 +1542,24 @@ def build_sell_ui(parent: QWidget, username: str):
             total_minor = current_total_minor()
             paid_minor = money_to_minor(paid_entry.text() or "0")
 
-            if paid_minor > total_minor:
-                raise ValueError("المبلغ المدفوع أكبر من إجمالي الفاتورة")
-
-            if selected_customer is None and not new_name and paid_minor != total_minor:
-                raise ValueError("يجب دفع فاتورة العميل النقدي بالكامل")
-
             method_id = payment_menu.currentData()
 
             if method_id is None:
                 raise ValueError("اختر طريقة دفع")
 
             method_id = int(method_id)
+
+            # Anonymous customers must pay at least the full invoice.
+            # Registered customers can pay partially.
+            if selected_customer is None and not new_name and paid_minor < total_minor:
+                raise ValueError("يجب دفع إجمالي الفاتورة بالكامل للعميل النقدي")
+
+            # Overpayment is allowed only for cash, since change must be returned.
+            if (
+                paid_minor > total_minor
+                and method_kind_by_id.get(method_id) != "CASH"
+            ):
+                raise ValueError("الدفع بأكثر من إجمالي الفاتورة متاح فقط عند اختيار النقدية")
 
             # ---------------- prepare sale items ----------------
             sale_items = [
@@ -1578,6 +1590,7 @@ def build_sell_ui(parent: QWidget, username: str):
                 new_customer_phone=new_phone,
                 shift_id=shift_id,
                 note="بيع من نقطة الكاشير",
+                expected_total_minor=total_minor,
             )
 
         except Exception as exc:
